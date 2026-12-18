@@ -316,9 +316,11 @@ public final class ShaderRenderRuntime {
                     source, 330, false, Set.of()), ProgramStage.FRAGMENT);
             SemanticAnalyzer.analyze(module);
             blitShaderSpirv = SpirvCompiler.compile(module);
+            var sourceVar = module.findGlobal("source");
+            int sourceBinding = sourceVar == null ? 0 : sourceVar.spirvBinding;
             blitMetadata = new StageMetadata(StageMetadata.SCHEMA_VERSION, null, -1, 0,
                     Map.of(), Map.of(), List.of(),
-                    List.of(new StageMetadata.SamplerInfo("source", 0)),
+                    List.of(new StageMetadata.SamplerInfo("source", sourceBinding)),
                     List.of(new StageMetadata.InterfaceInfo("uv", "vec2", 0, null)),
                     List.of(0));
         }
