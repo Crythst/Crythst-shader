@@ -266,6 +266,60 @@ public final class ShaderCompiler {
         return text.getBytes(StandardCharsets.UTF_8);
     }
 
+    /**
+     * Lowers legacy fixed-function vertex inputs to the modern Iris vertex
+     * attribute set. Packs that use {@code gl_Vertex}/{@code gl_Color}/
+     * {@code gl_MultiTexCoord*} then consume the same interleaved geometry
+     * buffers as packs that declare {@code vaPosition}/{@code vaColor}/etc.
+     */
+    public static String rewriteVertexCompatibility(String source) {
+        if (source == null || source.isEmpty()) {
+            return source == null ? "" : source;
+        }
+        String result = source;
+        result = replaceToken(result, "gl_Vertex", "vec4(vaPosition + chunkOffset, 1.0)");
+        result = replaceToken(result, "gl_Normal", "vaNormal");
+        result = replaceToken(result, "gl_Color", "vaColor");
+        result = replaceToken(result, "gl_SecondaryColor", "vec4(0.0)");
+        result = replaceToken(result, "gl_MultiTexCoord0", "vec4(vaUV0, 0.0, 1.0)");
+        result = replaceToken(result, "gl_MultiTexCoord1", "vec4(__crythst_uv2f, 0.0, 1.0)");
+        result = replaceToken(result, "gl_MultiTexCoord2", "vec4(0.0)");
+        result = replaceToken(result, "gl_MultiTexCoord3", "vec4(0.0)");
+        return result;
+    }
+
+    private static String replaceToken(String source, String token, String replacement) {
+        if (!source.contains(token)) {
+            return source;
+        }
+        StringBuilder out = new StringBuilder(source.length() + 64);
+        int i = 0;
+        int length = source.length();
+        int tokenLength = token.length();
+        while (i < length) {
+            int found = source.indexOf(token, i);
+            if (found < 0) {
+                out.append(source, i, length);
+                break;
+            }
+            boolean startOk = found == 0 || !isIdentifierPart(source.charAt(found - 1));
+            int end = found + tokenLength;
+            boolean endOk = end >= length || !isIdentifierPart(source.charAt(end));
+            if (startOk && endOk) {
+                out.append(source, i, found).append(replacement);
+                i = end;
+            } else {
+                out.append(source, i, found + tokenLength);
+                i = end;
+            }
+        }
+        return out.toString();
+    }
+
+    private static boolean isIdentifierPart(char c) {
+        return Character.isLetterOrDigit(c) || c == '_' || c == '$';
+    }
+
     // ---- Metadata --------------------------------------------------------
 
     /** Extracts the render-bridge metadata from an analysed/emitted module. */
@@ -352,7 +406,16 @@ public final class ShaderCompiler {
         }
 
         long startNanos = System.nanoTime();
-        IrModule module = GlslParser.parse(preprocessed, stage);
+        PreprocessedSource parseSource = preprocessed;
+        if (stage == ProgramStage.VERTEX) {
+            String rewritten = rewriteVertexCompatibility(preprocessed.source());
+            if (!rewritten.equals(preprocessed.source())) {
+                parseSource = new PreprocessedSource(preprocessed.entryFile(), rewritten,
+                        preprocessed.version(), preprocessed.es(), preprocessed.includedFiles(),
+                        preprocessed.outputTargets());
+            }
+        }
+        IrModule module = GlslParser.parse(parseSource, stage);
         SemanticAnalyzer.analyze(module);
         byte[] spirv = SpirvCompiler.compile(module);
         if (!ShaderDiskCache.isValidSpirv(spirv)) {
@@ -462,6 +525,19 @@ public final class ShaderCompiler {
                                     totalStages, completed, cachedStages, compiledStages,
                                     failedStages, program.name(), stage.name(), error.describe()));
                         }
+                    }
+                }
+                if (stageMap.containsKey(ProgramStage.VERTEX)
+                        && stageMap.containsKey(ProgramStage.FRAGMENT)) {
+                    try {
+                        SpirvLinker.Result linked = SpirvLinker.link(
+                                stageMap.get(ProgramStage.VERTEX),
+                                stageMap.get(ProgramStage.FRAGMENT));
+                        stageMap.put(ProgramStage.VERTEX, linked.vertex());
+                        stageMap.put(ProgramStage.FRAGMENT, linked.fragment());
+                    } catch (Throwable failure) {
+                        CrythstShader.LOGGER.warn("Could not link shader stages for {}: {}",
+                                program.name(), failure.toString());
                     }
                 }
                 if (!stageMap.isEmpty()) {

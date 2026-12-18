@@ -51,7 +51,14 @@
 
 ## 真正 Iris 级完整渲染（进行中）
 
+- [x] 着色器阶段接口链接：按变量名重映射 fragment input location 到 vertex output（`SpirvLinker`），并按名称稳定分配跨阶段 UBO 偏移/sampler binding（`StableShaderLayout`），使 vertex+fragment 可组成同一 Vulkan pipeline。
+- [x] 顶点着色器兼容改写：`gl_Vertex/gl_Color/gl_Normal/gl_MultiTexCoord*` 降级到 `vaPosition/vaColor/vaNormal/vaUV*` + `chunkOffset`。
+- [x] 地形几何捕获：`SectionBufferBuilder` 编译时同步生成含颜色/UV/光照/法线/切线/方块 ID 的紧凑 CPU 几何；`CompiledSectionMesh` 持有并在销毁时释放；按当前 pack 顶点布局上传并保留 section 相对位置。
+- [x] 特性几何捕获：`StagedVertexBuffer` 上传时按 pack 布局转换实体/方块实体/粒子等 `RenderType` 顶点，`PreparedRenderType` 记录绘制参数与纹理。
+- [x] 真正 G-buffer/shadow pass：`GeometryRenderer` 以捕获的 vanilla 几何重放 `shadow*` 与 `gbuffers_*` 程序到 shadow depth/color 与 colortex 目标，带独立 G-buffer 深度、逐 draw chunkOffset/矩阵/纹理 uniform、真实渲染通道与渲染管线。
+- [x] 后处理链基于真实 G-buffer：几何写入的 colortex 目标标记有效，deferred/composite/final 可消费；仅当几何未写 colortex0 时才用 vanilla 主画面填充。
 - [ ] RenderPearl 内部能力补齐：compute pipeline/dispatch、storage buffer/image、3D 纹理、完整 descriptor 类型。
-- [ ] 计算着色器支持：`ExecutionModel GLCompute`、`LocalSize`、shared memory/barrier、subgroup/atomic、SSBO 写入。
-- [ ] 世界几何管线接管：拦截区块/实体/天空/手部/粒子等 `RenderType` 与顶点缓冲，按 G-buffer/shadow 程序重绑定顶点格式、uniform、纹理。
-- [ ] 真正阴影贴图与 G-buffer 渲染、历史帧/TAA、完整帧 uniform。
+- [ ] 计算着色器支持：`ExecutionModel GLCompute`、`LocalSize`、shared memory/barrier、subgroup/atomic、SSBO 写入（shadowcomp/composite *.csh 仍未执行）。
+- [ ] 方块 `mc_Entity` 按 `block.properties` 映射真实材质 ID（当前使用 10000+blockStateId 默认值）；entityId/blockEntityId/currentRenderedItemId 精确逐对象 uniform。
+- [ ] 天空/手部/云/天气/线框/调试几何接管；完整阴影矩阵/阴影距离/级联与法线变换细节校验；多世界维度/历史帧/TAA 完整 uniform。
+- [ ] 运行时在实际 Minecraft 客户端内联调验证（当前仅离线编译/单测/spirv-val 验证）。

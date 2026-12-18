@@ -69,12 +69,11 @@ import java.util.Set;
 /**
  * RenderPearl/Vulkan runtime for compiled shader packs.
  *
- * <p>Executes the pack's composite and final programs as post-processing
- * passes. Composite programs render into declared/persistent colortex targets
- * (including multi-target {@code DRAWBUFFERS}/{@code RENDERTARGETS} output)
- * and the final program (or the last colortex0 composite) presents into the
- * main colour target. Geometry passes (gbuffers/shadow/deferred) are compiled
- * and cached by the asynchronous compiler and integrated in a later milestone.</p>
+ * <p>Captures vanilla terrain section geometry and feature RenderType draws
+ * each frame, replays them with the pack's {@code shadow*} and
+ * {@code gbuffers_*} vertex+fragment programs into real shadow/G-buffer
+ * targets ({@link GeometryRenderer}), and then executes the pack's deferred,
+ * composite and final fullscreen programs as post-processing passes.</p>
  */
 public final class ShaderRenderRuntime {
     private static final int MAX_COLOR_ATTACHMENTS = 4;
@@ -92,6 +91,17 @@ public final class ShaderRenderRuntime {
     Matrix4f lastShadowProjection = new Matrix4f();
     double[] lastCameraPos = new double[]{0, 0, 0};
     float lastWetness;
+    private volatile float shadowDistance = 128.0f;
+
+    public float shadowDistance() {
+        return shadowDistance;
+    }
+
+    public void setShadowDistance(float distance) {
+        if (distance > 8.0f && distance < 2048.0f) {
+            shadowDistance = distance;
+        }
+    }
 
     public boolean isWireframeEnabled() {
         return wireframeEnabled;
@@ -161,6 +171,7 @@ public final class ShaderRenderRuntime {
             return;
         }
         try {
+            this.shadowDistance = active.shadowDistance;
             active.render(minecraft, main, this);
         } catch (Throwable error) {
             if (!loggedError) {
@@ -321,7 +332,7 @@ public final class ShaderRenderRuntime {
 
     // ---- Active pack state ----------------------------------------------
 
-    private static final class TargetSlot {
+    static final class TargetSlot {
         int width;
         int height;
         GpuFormat format;
@@ -362,10 +373,10 @@ public final class ShaderRenderRuntime {
         }
     }
 
-    private record LoadedTexture(GpuTextureView view, GpuSampler sampler, GpuTexture ownedTexture) {
+    record LoadedTexture(GpuTextureView view, GpuSampler sampler, GpuTexture ownedTexture) {
     }
 
-    private static final class ActivePack {
+    static final class ActivePack {
         final CompiledShaderPack result;
         final RenderTargetConfig targetConfig;
         final List<StageRuntime> stages = new ArrayList<>();
@@ -380,7 +391,11 @@ public final class ShaderRenderRuntime {
         TextureTarget shadowDepth;
         TextureTarget shadowColor0;
         TextureTarget shadowColor1;
+        TextureTarget gbufferDepth;
         int shadowResolution = 2048;
+        float shadowDistance = 128.0f;
+        GeometryRenderer geometryRenderer;
+        final Set<Integer> geometryWrittenTargets = new LinkedHashSet<>();
         final boolean hasFinal;
         GpuTexture whiteTexture;
         GpuTextureView whiteView;
@@ -392,13 +407,10 @@ public final class ShaderRenderRuntime {
             this.result = result;
             this.targetConfig = result.pack() == null || result.pack().renderTargets() == null
                     ? RenderTargetConfig.empty() : result.pack().renderTargets();
+            this.geometryRenderer = new GeometryRenderer(result, this);
             List<StageRuntime> collected = new ArrayList<>();
             for (CompiledProgram program : result.programs()) {
                 ProgramKind kind = program.kind();
-                // Geometry programs (shadow/gbuffers) cannot be emulated by a
-                // fullscreen quad; executing them as proxies corrupts the
-                // G-buffer with invalid screen-space data. Only run fullscreen
-                // deferred/composite/final stages and keep vanilla main intact.
                 if (kind != ProgramKind.DEFERRED && kind != ProgramKind.COMPOSITE
                         && kind != ProgramKind.FINAL) {
                     continue;
@@ -435,6 +447,25 @@ public final class ShaderRenderRuntime {
                 }
             }
             neededTargets.add(0);
+            if (geometryRenderer != null) {
+                for (int target : geometryRenderer.writtenTargets()) {
+                    if (target >= 0 && target <= 15) {
+                        neededTargets.add(target);
+                    }
+                }
+            }
+            try {
+                var option = result.pack() == null || result.pack().properties() == null ? null
+                        : result.pack().properties().option("shadowDistance");
+                if (option != null && option.defaultValue() != null) {
+                    String value = option.defaultValue().trim().replaceAll("[fFdD]$", "");
+                    float parsed = Float.parseFloat(value);
+                    if (parsed > 8f && parsed < 2048f) {
+                        this.shadowDistance = parsed;
+                    }
+                }
+            } catch (RuntimeException ignored) {
+            }
             this.hasFinal = finalFound;
         }
 
@@ -592,12 +623,28 @@ public final class ShaderRenderRuntime {
                 encoder.clearColorTexture(shadowColor1.getColorTexture(),
                         new Vector4f(0f, 0f, 0f, 0f));
             }
-            // Seed colortex0 with the vanilla main colour so post chains have a
-            // real image to process before full G-buffer integration exists.
+            if (gbufferDepth != null && gbufferDepth.getDepthTexture() != null) {
+                encoder.clearDepthTexture(gbufferDepth.getDepthTexture(), 0.0);
+            }
+            geometryWrittenTargets.clear();
+            if (geometryRenderer != null && geometryRenderer.hasPrograms()) {
+                try {
+                    geometryWrittenTargets.addAll(geometryRenderer.render(minecraft, device, encoder,
+                            frameUniforms, main, this));
+                } catch (Throwable error) {
+                    CrythstShader.LOGGER.error("Crythst Shader geometry pass failed", error);
+                }
+                GeometryCapture.endFrame();
+            }
+            // Seed colortex0 with the vanilla main colour only when geometry
+            // programs did not produce a real G-buffer colortex0.
             TargetSlot colortex0 = colorTargets.get(0);
-            if (colortex0 != null && colortex0.view != null && main.getColorTextureView() != null) {
+            boolean seededColortex0 = false;
+            if (!geometryWrittenTargets.contains(0) && colortex0 != null && colortex0.view != null
+                    && main.getColorTextureView() != null) {
                 blit(encoder, colortex0.view, colortex0.format,
                         main.getColorTextureView(), main.width, main.height, linear);
+                seededColortex0 = true;
             }
 
             if (main.getDepthTexture() != null) {
@@ -615,7 +662,10 @@ public final class ShaderRenderRuntime {
             // colortex0 contains the vanilla main render. A target only becomes
             // valid after a successfully executed fullscreen stage writes it.
             Set<Integer> validTargets = new LinkedHashSet<>();
-            validTargets.add(0);
+            validTargets.addAll(geometryWrittenTargets);
+            if (seededColortex0) {
+                validTargets.add(0);
+            }
             boolean finalExecuted = false;
             boolean colortex0Dirty = false;
             for (int stageIndex = 0; stageIndex < stages.size(); stageIndex++) {
@@ -837,6 +887,12 @@ public final class ShaderRenderRuntime {
                         GpuFormat.D32_FLOAT);
             } else if (depthCopy2.width != width || depthCopy2.height != height) {
                 depthCopy2.resize(width, height);
+            }
+            if (gbufferDepth == null) {
+                gbufferDepth = new TextureTarget("crythst_gbuffer_depth", width, height, null,
+                        GpuFormat.D32_FLOAT);
+            } else if (gbufferDepth.width != width || gbufferDepth.height != height) {
+                gbufferDepth.resize(width, height);
             }
             if (shadowResolution <= 0) {
                 int parsed = 2048;
@@ -1078,6 +1134,15 @@ public final class ShaderRenderRuntime {
                 shadowColor1.destroyBuffers();
                 shadowColor1 = null;
             }
+            if (gbufferDepth != null) {
+                gbufferDepth.destroyBuffers();
+                gbufferDepth = null;
+            }
+            if (geometryRenderer != null) {
+                geometryRenderer.close();
+                geometryRenderer = null;
+            }
+            GeometryCapture.setActiveLayout(null, false);
             if (whiteView != null) {
                 whiteView.close();
                 whiteView = null;
@@ -1238,7 +1303,7 @@ public final class ShaderRenderRuntime {
 
     // ---- Frame uniform packing ------------------------------------------
 
-    private static final class FrameUniforms {
+    static final class FrameUniforms {
         final int width;
         final int height;
         final float partialTick;
@@ -1285,6 +1350,84 @@ public final class ShaderRenderRuntime {
         final float centerDepth;
         final float nightVision;
         final float blindness;
+        // Per-draw geometry-pass context (shadow pass / terrain chunk offset).
+        boolean shadowContext;
+        float chunkX;
+        float chunkY;
+        float chunkZ;
+        Matrix4f contextModelView;
+        Matrix4f contextProjection;
+        Matrix4f legacyModelView;
+
+        FrameUniforms(FrameUniforms base) {
+            this.width = base.width;
+            this.height = base.height;
+            this.partialTick = base.partialTick;
+            this.gameTime = base.gameTime;
+            this.frameTime = base.frameTime;
+            this.frameCounter = base.frameCounter;
+            this.modelView = base.modelView;
+            this.modelViewInverse = base.modelViewInverse;
+            this.projection = base.projection;
+            this.projectionInverse = base.projectionInverse;
+            this.modelViewProjection = base.modelViewProjection;
+            this.previousModelView = base.previousModelView;
+            this.previousModelViewInverse = base.previousModelViewInverse;
+            this.previousProjection = base.previousProjection;
+            this.previousProjectionInverse = base.previousProjectionInverse;
+            this.shadowModelView = base.shadowModelView;
+            this.shadowModelViewInverse = base.shadowModelViewInverse;
+            this.shadowProjection = base.shadowProjection;
+            this.shadowProjectionInverse = base.shadowProjectionInverse;
+            this.camX = base.camX;
+            this.camY = base.camY;
+            this.camZ = base.camZ;
+            this.prevCamX = base.prevCamX;
+            this.prevCamY = base.prevCamY;
+            this.prevCamZ = base.prevCamZ;
+            this.sunAngle = base.sunAngle;
+            this.rain = base.rain;
+            this.thunder = base.thunder;
+            this.wetness = base.wetness;
+            this.eyeInWater = base.eyeInWater;
+            this.near = base.near;
+            this.far = base.far;
+            this.fogStart = base.fogStart;
+            this.fogEnd = base.fogEnd;
+            this.fogR = base.fogR;
+            this.fogG = base.fogG;
+            this.fogB = base.fogB;
+            this.skyR = base.skyR;
+            this.skyG = base.skyG;
+            this.skyB = base.skyB;
+            this.dayTime = base.dayTime;
+            this.worldDay = base.worldDay;
+            this.moonPhase = base.moonPhase;
+            this.centerDepth = base.centerDepth;
+            this.nightVision = base.nightVision;
+            this.blindness = base.blindness;
+            this.shadowContext = base.shadowContext;
+            this.chunkX = base.chunkX;
+            this.chunkY = base.chunkY;
+            this.chunkZ = base.chunkZ;
+            this.contextModelView = base.contextModelView;
+            this.contextProjection = base.contextProjection;
+            this.legacyModelView = base.legacyModelView;
+        }
+
+        FrameUniforms forGeometry(boolean shadow, float chunkX, float chunkY, float chunkZ) {
+            FrameUniforms copy = new FrameUniforms(this);
+            copy.shadowContext = shadow;
+            copy.chunkX = chunkX;
+            copy.chunkY = chunkY;
+            copy.chunkZ = chunkZ;
+            Matrix4f mv = shadow ? this.shadowModelView : this.modelView;
+            Matrix4f proj = shadow ? this.shadowProjection : this.projection;
+            copy.contextModelView = mv;
+            copy.contextProjection = proj;
+            copy.legacyModelView = new Matrix4f(mv);
+            return copy;
+        }
 
         FrameUniforms(Minecraft minecraft, ShaderRenderRuntime runtime, int width, int height,
                       float partialTick) {
@@ -1412,26 +1555,42 @@ public final class ShaderRenderRuntime {
             // later geometry-pass milestone; matrices keep shaders well-defined).
             Vector3f sunDir = new Vector3f((float) Math.sin(sun) * 0.6f,
                     Math.max(0.05f, (float) Math.cos(sun)), 0.4f).normalize();
+            float radius = runtime.shadowDistance();
             Matrix4f shadowView = new Matrix4f().lookAt(
-                    new Vector3f(sunDir).mul(100.0f), new Vector3f(0, 0, 0),
+                    new Vector3f(sunDir).mul(radius * 2.0f), new Vector3f(0, 0, 0),
                     new Vector3f(0, 1, 0));
-            float radius = 128.0f;
             Matrix4f shadowProj = new Matrix4f().ortho(-radius, radius, -radius, radius,
-                    -radius * 2.0f, radius * 2.0f);
+                    0.1f, radius * 4.0f, true);
             this.shadowModelView = shadowView;
             this.shadowModelViewInverse = new Matrix4f(shadowView).invert();
             this.shadowProjection = shadowProj;
             this.shadowProjectionInverse = new Matrix4f(shadowProj).invert();
+            this.shadowContext = false;
+            this.chunkX = 0f;
+            this.chunkY = 0f;
+            this.chunkZ = 0f;
+            this.contextModelView = this.modelView;
+            this.contextProjection = this.projection;
+            this.legacyModelView = this.modelView;
         }
 
         Matrix4f matrix(String name) {
             String lower = name.toLowerCase(Locale.ROOT);
             return switch (lower) {
-                case "gbuffermodelview", "modelviewmatrix" -> modelView;
-                case "gbuffermodelviewinverse", "modelviewmatrixinverse" -> modelViewInverse;
-                case "gbufferprojection", "projectionmatrix" -> projection;
-                case "gbufferprojectioninverse", "projectionmatrixinverse" -> projectionInverse;
-                case "modelviewprojectionmatrix", "gbuffermodelviewprojection" -> modelViewProjection;
+                case "gl_modelviewmatrix" -> legacyModelView;
+                case "gl_projectionmatrix" -> contextProjection;
+                case "gl_modelviewprojectionmatrix" -> new Matrix4f(contextProjection).mul(legacyModelView);
+                case "gl_normalmatrix" -> contextModelView;
+                case "gbuffermodelview" -> modelView;
+                case "modelviewmatrix" -> contextModelView;
+                case "gbuffermodelviewinverse" -> modelViewInverse;
+                case "modelviewmatrixinverse" -> new Matrix4f(contextModelView).invert();
+                case "gbufferprojection" -> projection;
+                case "projectionmatrix" -> contextProjection;
+                case "gbufferprojectioninverse" -> projectionInverse;
+                case "projectionmatrixinverse" -> new Matrix4f(contextProjection).invert();
+                case "modelviewprojectionmatrix" -> new Matrix4f(contextProjection).mul(contextModelView);
+                case "gbuffermodelviewprojection" -> modelViewProjection;
                 case "gbufferpreviousmodelview", "previousmodelviewmatrix" -> previousModelView;
                 case "gbufferpreviousmodelviewinverse" -> previousModelViewInverse;
                 case "gbufferpreviousprojection", "previousprojectionmatrix" -> previousProjection;
@@ -1440,9 +1599,24 @@ public final class ShaderRenderRuntime {
                 case "shadowmodelviewinverse" -> shadowModelViewInverse;
                 case "shadowprojection" -> shadowProjection;
                 case "shadowprojectioninverse" -> shadowProjectionInverse;
+                case "shadowmodelviewprojection" -> new Matrix4f(shadowProjection).mul(shadowModelView);
                 default -> null;
             };
         }
+    }
+
+    private static int matrixBytes(String typeName) {
+        try {
+            if (typeName.length() == 4 && typeName.startsWith("mat")) {
+                return 16 * (typeName.charAt(3) - '0');
+            }
+            if (typeName.startsWith("mat") && typeName.contains("x")) {
+                int x = typeName.indexOf('x');
+                return 16 * (typeName.charAt(x - 1) - '0');
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return 64;
     }
 
     private static void writeMatrix(ByteBuffer data, int offset, String typeName, Matrix4f matrix) {
@@ -1474,6 +1648,28 @@ public final class ShaderRenderRuntime {
         }
         String type = typeName == null ? "float" : typeName;
         String lower = name.toLowerCase(Locale.ROOT);
+        if (type.startsWith("mat") && type.contains("[")) {
+            int count = 8;
+            try {
+                int open = type.indexOf('[');
+                int close = type.indexOf(']', open);
+                if (open >= 0 && close > open + 1) {
+                    count = Math.max(1, Integer.parseInt(type.substring(open + 1, close).trim()));
+                }
+            } catch (RuntimeException ignored) {
+            }
+            Matrix4f matrix = u.matrix(name);
+            if (matrix == null) {
+                matrix = new Matrix4f();
+            }
+            String scalarType = type.substring(0, type.indexOf('['));
+            int bytes = matrixBytes(scalarType);
+            for (int i = 0; i < count; i++) {
+                writeMatrix(data, offset + i * bytes, scalarType,
+                        lower.equals("gl_texturematrix") ? new Matrix4f() : matrix);
+            }
+            return;
+        }
         if (type.startsWith("mat")) {
             Matrix4f matrix = u.matrix(name);
             if (matrix == null) {
@@ -1493,10 +1689,11 @@ public final class ShaderRenderRuntime {
         if (type.equals("vec2")) {
             float a;
             float b;
-            if (lower.equals("screensize") || lower.equals("viewsize") || lower.equals("resolution")) {
+            if (lower.equals("screensize") || lower.equals("viewsize") || lower.equals("resolution")
+                    || lower.equals("view_res")) {
                 a = u.width;
                 b = u.height;
-            } else if (lower.contains("pixel")) {
+            } else if (lower.contains("pixel") || lower.equals("texelsize")) {
                 a = 1.0f / Math.max(1, u.width);
                 b = 1.0f / Math.max(1, u.height);
             } else if (lower.equals("atlassize")) {
@@ -1567,6 +1764,11 @@ public final class ShaderRenderRuntime {
                     a = 0;
                     b = 1;
                     c = 0;
+                }
+                case "chunkoffset" -> {
+                    a = u.chunkX;
+                    b = u.chunkY;
+                    c = u.chunkZ;
                 }
                 case "fogcolor" -> {
                     a = u.fogR;
@@ -1649,6 +1851,11 @@ public final class ShaderRenderRuntime {
         putFloat(data, offset, floatValue(lower, u));
     }
 
+    static void writeUniformValueForGeometry(ByteBuffer data, int offset, String typeName,
+                                             String name, FrameUniforms u) {
+        writeUniformValue(data, offset, typeName, name, u);
+    }
+
     private static boolean boolValue(String lower, FrameUniforms u) {
         return switch (lower) {
             case "hidegui", "iseyeinwater" -> lower.equals("iseyeinwater") && u.eyeInWater != 0;
@@ -1677,6 +1884,8 @@ public final class ShaderRenderRuntime {
             case "viewwidth", "width", "screenwidth" -> u.width;
             case "viewheight", "height", "screenheight" -> u.height;
             case "aspectratio" -> u.width / (float) Math.max(1, u.height);
+            case "fov" -> 70.0f;
+            case "timeday", "daytime" -> u.dayTime / 24000.0f;
             case "near" -> u.near;
             case "far", "viewdistance" -> u.far;
             case "frametimecounter", "frametime" -> u.frameTime;

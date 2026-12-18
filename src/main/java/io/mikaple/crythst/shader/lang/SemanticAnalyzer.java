@@ -9,6 +9,7 @@ import io.mikaple.crythst.shader.ir.IrType;
 import io.mikaple.crythst.shader.ir.IrUniformBlock;
 import io.mikaple.crythst.shader.ir.IrVariable;
 import io.mikaple.crythst.shader.ir.Std140Layout;
+import io.mikaple.crythst.shader.ir.StableShaderLayout;
 import io.mikaple.crythst.shader.pack.ProgramStage;
 
 import java.util.ArrayDeque;
@@ -237,24 +238,18 @@ public final class SemanticAnalyzer {
                 looseUniforms.add(variable);
             }
         }
-        int binding = 0;
         if (!looseUniforms.isEmpty()) {
-            List<IrStruct.Field> fields = new ArrayList<>();
-            for (IrVariable variable : looseUniforms) {
-                fields.add(new IrStruct.Field(variable.name, variable.type));
-            }
-            module.packedUniformSize = Std140Layout.layout(fields);
-            for (int i = 0; i < looseUniforms.size(); i++) {
-                looseUniforms.get(i).uniformOffset = fields.get(i).offset;
-            }
-            module.packedUniformBinding = binding++;
+            // Use stage-independent offsets so vertex and fragment stages of
+            // one program can share a single packed uniform buffer in Vulkan.
+            module.packedUniformSize = StableShaderLayout.layout(looseUniforms);
+            module.packedUniformBinding = StableShaderLayout.PACKED_UNIFORM_BINDING;
         }
         for (IrUniformBlock block : module.uniformBlocks) {
-            block.spirvBinding(binding++);
+            block.spirvBinding(StableShaderLayout.blockBinding(block.instanceName()));
         }
         for (IrVariable variable : module.globals) {
             if (variable.kind == IrVariable.Kind.SAMPLER) {
-                variable.spirvBinding = binding++;
+                variable.spirvBinding = StableShaderLayout.samplerBinding(variable.name);
             }
         }
     }
@@ -687,7 +682,7 @@ public final class SemanticAnalyzer {
         switch (name) {
             case "vaPosition", "vaNormal" -> type = IrType.FLOAT3;
             case "vaColor", "mc_midTexCoord", "at_tangent", "at_midBlock" -> type = IrType.FLOAT4;
-            case "vaUV0" -> type = IrType.FLOAT2;
+            case "vaUV0", "__crythst_uv2f" -> type = IrType.FLOAT2;
             case "vaUV1", "vaUV2" -> type = IrType.INT2;
             case "dhMaterialId" -> type = IrType.INT;
             default -> { return null; }
@@ -729,7 +724,9 @@ public final class SemanticAnalyzer {
                     "upPosition", "shadowLightPosition", "fogColor", "skyColor", "sunColor",
                     "moonColor", "sunDirection", "shadowDirection", "cameraMovement",
                     "voxelOffset", "voxelMovement", "shadowModelViewProj0", "shadowModelViewProj1",
-                    "shadowModelViewProj2", "shadowModelViewProj3", "lodProjectionInverse1" -> IrType.FLOAT3;
+                    "shadowModelViewProj2", "shadowModelViewProj3", "lodProjectionInverse1",
+                    "chunkOffset", "cameraPositionFract", "cameraPositionToPrevious",
+                    "light_dir", "shadowLightDirection" -> IrType.FLOAT3;
             case "spriteBounds", "lodProjection0" -> IrType.FLOAT4;
             case "dhProjection", "dhProjectionInverse", "dhPreviousProjection",
                     "dhShadowProjection", "dhShadowModelView",

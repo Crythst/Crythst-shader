@@ -6,7 +6,16 @@
   "client": [
     "LevelRendererMixin",
     "OptionsSubScreenAccessor",
-    "VideoSettingsScreenMixin"
+    "VideoSettingsScreenMixin",
+    "StagedDrawAccessor",
+    "StagedVertexBufferMixin",
+    "PreparedRenderTypeMixin",
+    "DynamicGpuDataMixin",
+    "ChunkSectionsToRenderDrawSeparateMixin",
+    "ModelBlockRendererMixin",
+    "SectionBufferBuilderMixin",
+    "SectionCompilerMixin",
+    "CompiledSectionMeshMixin"
   ],
   "injectors": {
     "defaultRequire": 1
