@@ -31,7 +31,7 @@ public abstract class SectionBufferBuilderMixin {
     @Unique
     private final List<GeometryData.QuadCapture> crythst$quads = new ArrayList<>();
 
-    @Inject(method = "addQuad(Lnet/minecraft/client/resources/model/geometry/BakedQuad;FFFIJ)V",
+    @Inject(method = "addQuad(Lnet/minecraft/client/resources/model/geometry/BakedQuad;FFFIIJ)V",
             at = @At("HEAD"))
     private void crythst$captureQuad(BakedQuad quad, float x, float y, float z, int color,
                                      int brightnessPacked, long lightCoordsPacked, CallbackInfo ci) {
