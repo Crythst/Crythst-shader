@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "id": "${mod_id}",
+  "version": "${version}",
+  "name": "${mod_name}",
+  "description": "${description}",
+  "authors": [
+    "${mod_author}"
+  ],
+  "contact": {
+    "sources": "https://github.com/mikaple/Crythst-shader"
+  },
+  "license": "${license}",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "io.mikaple.crythst.shader.CrythstShader"
+    ],
+    "client": [
+      "io.mikaple.crythst.shader.CrythstShaderClient"
+    ]
+  },
+  "mixins": [
+    "crythst_shader.mixins.json",
+    "crythst_shader.client.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=${fabric_loader_version}",
+    "minecraft": "~${minecraft_version}",
+    "java": ">=25",
+    "fabric-api": "*",
+    "crythst": ">=${crythst_version}"
+  }
+}

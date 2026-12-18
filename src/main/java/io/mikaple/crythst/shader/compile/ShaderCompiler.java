@@ -1,0 +1,516 @@
+package io.mikaple.crythst.shader.compile;
+
+import io.mikaple.crythst.shader.CrythstShader;
+import io.mikaple.crythst.shader.cache.HashUtil;
+import io.mikaple.crythst.shader.cache.ShaderDiskCache;
+import io.mikaple.crythst.shader.config.ShaderConfig;
+import io.mikaple.crythst.shader.ir.IrModule;
+import io.mikaple.crythst.shader.ir.IrStruct;
+import io.mikaple.crythst.shader.ir.IrUniformBlock;
+import io.mikaple.crythst.shader.ir.IrVariable;
+import io.mikaple.crythst.shader.lang.GlslParser;
+import io.mikaple.crythst.shader.lang.PreprocessedSource;
+import io.mikaple.crythst.shader.lang.Preprocessor;
+import io.mikaple.crythst.shader.lang.SemanticAnalyzer;
+import java.util.Set;
+import java.util.HashSet;
+import io.mikaple.crythst.shader.lang.ShaderCompileException;
+import io.mikaple.crythst.shader.pack.PackSource;
+import io.mikaple.crythst.shader.pack.ProgramStage;
+import io.mikaple.crythst.shader.pack.ShaderPack;
+import io.mikaple.crythst.shader.pack.ShaderProgram;
+import io.mikaple.crythst.shader.pack.ShaderProperties;
+import io.mikaple.crythst.shader.spirv.SpirvCompiler;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+
+/**
+ * Synchronous GLSL -> IR -> SPIR-V compiler with a content-addressed disk
+ * cache for binaries, metadata and IR dumps.
+ */
+public final class ShaderCompiler {
+    private static final String BACKEND_TAG = "vulkan-spv1.0";
+
+    private final ShaderConfig config;
+    private final ShaderDiskCache cache;
+
+    public ShaderCompiler(ShaderConfig config, ShaderDiskCache cache) {
+        this.config = config == null ? new ShaderConfig() : config;
+        this.cache = cache == null ? new ShaderDiskCache(this.config.cacheDirectory()) : cache;
+    }
+
+    public ShaderCompiler(ShaderConfig config) {
+        this(config, null);
+    }
+
+    public ShaderDiskCache cache() {
+        return cache;
+    }
+
+    public ShaderConfig config() {
+        return config;
+    }
+
+    // ---- Defines ---------------------------------------------------------
+
+    /**
+     * Builds the preprocessor defines visible to a program stage: Iris /
+     * OptiFine compatibility constants, the stage marker and the pack's
+     * configured screen options.
+     */
+    public static Map<String, String> buildDefines(ShaderPack pack, ShaderConfig config,
+                                                   ProgramStage stage, String programName) {
+        Map<String, String> defines = new LinkedHashMap<>();
+        defines.put("IRIS", "1");
+        defines.put("IS_IRIS", "1");
+        defines.put("OPTIFINE", "1");
+        defines.put("CRYTHST_SHADER", "1");
+        defines.put("VULKAN", "1");
+        defines.put("RENDERPEARL", "1");
+        defines.put("MC_VERSION", "26004");
+        defines.put("MC_GL_VERSION", "460");
+        defines.put("MC_GLSL_VERSION", "460");
+        defines.put("MC_NORMAL_MAP", "1");
+        defines.put("MC_SPECULAR_MAP", "1");
+        defines.put("MC_RENDER_QUALITY", "1");
+        defines.put("MC_SHADOW_QUALITY", "1");
+        defines.put("MC_HAND_DEPTH", "0.125");
+        // Distant Horizons / Iris shader compatibility constants.
+        defines.put("DH_BLOCK_UNKNOWN", "0");
+        defines.put("DH_BLOCK_LEAVES", "1");
+        defines.put("DH_BLOCK_STONE", "2");
+        defines.put("DH_BLOCK_WOOD", "3");
+        defines.put("DH_BLOCK_METAL", "4");
+        defines.put("DH_BLOCK_DIRT", "5");
+        defines.put("DH_BLOCK_LAVA", "6");
+        defines.put("DH_BLOCK_DEEPSLATE", "7");
+        defines.put("DH_BLOCK_SNOW", "8");
+        defines.put("DH_BLOCK_SAND", "9");
+        defines.put("DH_BLOCK_WOOL", "10");
+        defines.put("DH_BLOCK_TERRACOTTA", "11");
+        defines.put("DH_BLOCK_FLOWER", "12");
+        defines.put("DH_BLOCK_WATER", "13");
+        defines.put("DH_BLOCK_ILLUMINATED", "14");
+        defines.put("DH_BLOCK_NETHER_STONE", "15");
+        // Iris render stage constants (MC_RENDER_STAGE_*).
+        defines.put("MC_RENDER_STAGE_NONE", "0");
+        defines.put("MC_RENDER_STAGE_SKY", "1");
+        defines.put("MC_RENDER_STAGE_SUNSET", "2");
+        defines.put("MC_RENDER_STAGE_CUSTOM_SKY", "3");
+        defines.put("MC_RENDER_STAGE_SUN", "4");
+        defines.put("MC_RENDER_STAGE_MOON", "5");
+        defines.put("MC_RENDER_STAGE_STARS", "6");
+        defines.put("MC_RENDER_STAGE_VOID", "7");
+        defines.put("MC_RENDER_STAGE_TERRAIN_SOLID", "8");
+        defines.put("MC_RENDER_STAGE_TERRAIN_CUTOUT_MIPPED", "9");
+        defines.put("MC_RENDER_STAGE_TERRAIN_CUTOUT", "10");
+        defines.put("MC_RENDER_STAGE_ENTITIES", "11");
+        defines.put("MC_RENDER_STAGE_BLOCK_ENTITIES", "12");
+        defines.put("MC_RENDER_STAGE_DESTROY", "13");
+        defines.put("MC_RENDER_STAGE_OUTLINE", "14");
+        defines.put("MC_RENDER_STAGE_DEBUG", "15");
+        defines.put("MC_RENDER_STAGE_HAND_SOLID", "16");
+        defines.put("MC_RENDER_STAGE_TERRAIN_TRANSLUCENT", "17");
+        defines.put("MC_RENDER_STAGE_TRIPWIRE", "18");
+        defines.put("MC_RENDER_STAGE_PARTICLES", "19");
+        defines.put("MC_RENDER_STAGE_CLOUDS", "20");
+        defines.put("MC_RENDER_STAGE_RAIN_SNOW", "21");
+        defines.put("MC_RENDER_STAGE_WORLD_BORDER", "22");
+        defines.put("MC_RENDER_STAGE_HAND_TRANSLUCENT", "23");
+        defines.put("MC_RENDER_STAGE_CRUMBLING", "24");
+        defines.put("MC_RENDER_STAGE_VIGNETTE", "25");
+        defines.put("MC_RENDER_STAGE_SPIDER_EYES", "26");
+        defines.put("MC_RENDER_STAGE_HOTBAR", "27");
+        switch (stage) {
+            case VERTEX -> defines.put("VERTEX_SHADER", "1");
+            case FRAGMENT -> defines.put("FRAGMENT_SHADER", "1");
+            case GEOMETRY -> defines.put("GEOMETRY_SHADER", "1");
+            case COMPUTE -> defines.put("COMPUTE_SHADER", "1");
+            default -> {
+            }
+        }
+        if (pack != null && pack.properties() != null) {
+            String packId = pack.id();
+            for (ShaderProperties.ShaderOption option : pack.properties().options()) {
+                String name = option.name();
+                if (!isValidIdentifier(name) || option.kind() == ShaderProperties.ShaderOption.Kind.PROFILE) {
+                    continue;
+                }
+                String value = config == null
+                        ? option.defaultValue()
+                        : config.option(packId, name, option.defaultValue());
+                if (value == null || value.isEmpty()) {
+                    continue;
+                }
+                if (option.defineStyle()) {
+                    boolean booleanKind = option.kind() == ShaderProperties.ShaderOption.Kind.BOOLEAN
+                            || option.kind() == ShaderProperties.ShaderOption.Kind.BUTTON;
+                    if (booleanKind) {
+                        if (isFalseValue(value)) {
+                            continue; // locked but left undefined for #ifdef checks
+                        }
+                        defines.put(name, "1");
+                    } else {
+                        defines.put(name, value);
+                    }
+                } else {
+                    // const-style option: overridden directly in the source line;
+                    // synthetic define participates in cache-key hashing only.
+                    defines.put("__const_" + name, value);
+                }
+            }
+        }
+        return defines;
+    }
+
+    public static boolean isFalseValue(String value) {
+        if (value == null) {
+            return true;
+        }
+        String normalized = value.trim().toLowerCase(java.util.Locale.ROOT);
+        return normalized.isEmpty() || normalized.equals("false") || normalized.equals("off")
+                || normalized.equals("0") || normalized.equals("0.0");
+    }
+
+    public static Set<String> optionNames(ShaderPack pack) {
+        Set<String> names = new HashSet<>();
+        if (pack != null && pack.properties() != null) {
+            for (ShaderProperties.ShaderOption option : pack.properties().options()) {
+                if (isValidIdentifier(option.name())) {
+                    names.add(option.name());
+                }
+            }
+        }
+        return names;
+    }
+
+    public static boolean isProgramEnabled(ShaderPack pack, ShaderConfig config, ShaderProgram program) {
+        if (pack == null || pack.properties() == null || program == null) {
+            return true;
+        }
+        ShaderProperties properties = pack.properties();
+        String expression = null;
+        if (!program.world().isEmpty()) {
+            expression = properties.get("program." + program.world() + "/" + program.name() + ".enabled");
+        }
+        if (expression == null) {
+            expression = properties.get("program." + program.name() + ".enabled");
+        }
+        if (expression == null || expression.isBlank()) {
+            return true;
+        }
+        Map<String, String> defines = buildDefines(pack, config, ProgramStage.FRAGMENT, program.name());
+        try {
+            return Preprocessor.evaluateStatic(expression, defines);
+        } catch (RuntimeException error) {
+            CrythstShader.LOGGER.warn("Invalid program condition '{}' for {}: {}",
+                    expression, program.name(), error.getMessage());
+            return true;
+        }
+    }
+
+    static boolean isValidIdentifier(String name) {
+        if (name == null || name.isEmpty()) {
+            return false;
+        }
+        char first = name.charAt(0);
+        if (!(Character.isLetter(first) || first == '_') || first > 0x7f) {
+            return false;
+        }
+        for (int i = 1; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c > 0x7f || !(Character.isLetterOrDigit(c) || c == '_')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // ---- Cache key -------------------------------------------------------
+
+    /** Computes the content-addressed key for one preprocessed stage. */
+    public static String cacheKey(ShaderPack pack, String programName, ProgramStage stage,
+                                  Map<String, String> defines, PreprocessedSource preprocessed) {
+        TreeMap<String, String> sorted = new TreeMap<>();
+        if (defines != null) {
+            sorted.putAll(defines);
+        }
+        StringBuilder defineText = new StringBuilder();
+        for (Map.Entry<String, String> entry : sorted.entrySet()) {
+            defineText.append(entry.getKey()).append('=')
+                    .append(entry.getValue() == null ? "" : entry.getValue()).append('\n');
+        }
+        String format = pack == null || pack.format() == null
+                ? "" : pack.format().name();
+        return HashUtil.sha256Hex(
+                utf8(ShaderCompilerVersion.VERSION),
+                utf8(BACKEND_TAG),
+                utf8("stage-metadata-v" + StageMetadata.SCHEMA_VERSION),
+                utf8(format),
+                utf8(programName == null ? "" : programName),
+                utf8(stage == null ? "" : stage.name()),
+                utf8(defineText.toString()),
+                utf8(preprocessed == null ? "" : preprocessed.entryFile()),
+                utf8(preprocessed == null ? "" : preprocessed.source()));
+    }
+
+    private static byte[] utf8(String text) {
+        return text.getBytes(StandardCharsets.UTF_8);
+    }
+
+    // ---- Metadata --------------------------------------------------------
+
+    /** Extracts the render-bridge metadata from an analysed/emitted module. */
+    public static StageMetadata buildMetadata(IrModule module) {
+        if (module == null) {
+            return StageMetadata.empty();
+        }
+        Map<String, Integer> uniformOffsets = new LinkedHashMap<>();
+        Map<String, String> uniformTypes = new LinkedHashMap<>();
+        List<StageMetadata.SamplerInfo> samplers = new ArrayList<>();
+        for (IrVariable variable : module.globals) {
+            if (variable.kind == IrVariable.Kind.UNIFORM && variable.uniformBlock == null) {
+                uniformOffsets.put(variable.name, variable.uniformOffset);
+                uniformTypes.put(variable.name, variable.type.glslName());
+            } else if (variable.kind == IrVariable.Kind.SAMPLER) {
+                samplers.add(new StageMetadata.SamplerInfo(variable.name, variable.spirvBinding));
+            }
+        }
+        List<StageMetadata.BlockInfo> blocks = new ArrayList<>();
+        for (IrUniformBlock block : module.uniformBlocks) {
+            Map<String, Integer> fieldOffsets = new LinkedHashMap<>();
+            Map<String, String> fieldTypes = new LinkedHashMap<>();
+            List<String> fieldOrder = new ArrayList<>();
+            for (IrStruct.Field field : block.fields()) {
+                fieldOrder.add(field.name);
+                fieldOffsets.put(field.name, field.offset);
+                fieldTypes.put(field.name, field.type.glslName());
+            }
+            blocks.add(new StageMetadata.BlockInfo(block.instanceName(), block.blockName(),
+                    block.spirvBinding(), block.size(), fieldOffsets, fieldTypes, fieldOrder));
+        }
+        List<StageMetadata.InterfaceInfo> inputs = new ArrayList<>();
+        for (IrVariable variable : module.inputs()) {
+            inputs.add(new StageMetadata.InterfaceInfo(variable.name, variable.type.glslName(),
+                    variable.location, variable.builtin,
+                    variable.has(IrVariable.Qualifier.FLAT)));
+        }
+        String uniformBlockName = module.packedUniformBinding >= 0
+                ? StageMetadata.PACKED_UNIFORM_BLOCK_NAME : null;
+        return new StageMetadata(StageMetadata.SCHEMA_VERSION, uniformBlockName,
+                module.packedUniformBinding, module.packedUniformSize,
+                uniformOffsets, uniformTypes, blocks, samplers, inputs);
+    }
+
+    // ---- Single stage ----------------------------------------------------
+
+    /**
+     * Compiles one stage, consulting and populating the disk cache.
+     *
+     * @throws RuntimeException ({@link ShaderCompileException} for shader errors)
+     *                          when preprocessing, parsing, analysis or SPIR-V
+     *                          emission fails
+     */
+    public CompiledStage compileStage(ShaderPack pack, PackSource source, String programName,
+                                      ProgramStage stage, String sourceFile, ShaderConfig config) {
+        Map<String, String> defines = buildDefines(pack, config, stage, programName);
+        Preprocessor preprocessor = new Preprocessor(source).defineAll(defines)
+                .lockMacros(optionNames(pack));
+        if (pack != null && pack.properties() != null) {
+            for (ShaderProperties.ShaderOption option : pack.properties().options()) {
+                if (option.kind() == ShaderProperties.ShaderOption.Kind.PROFILE || option.defineStyle()) {
+                    continue;
+                }
+                String value = config == null ? option.defaultValue()
+                        : config.option(pack.id(), option.name(), option.defaultValue());
+                if (value != null && !value.isEmpty()) {
+                    preprocessor.overrideConst(option.name(), value);
+                }
+            }
+        }
+        PreprocessedSource preprocessed = preprocessor.process(sourceFile);
+        String key = cacheKey(pack, programName, stage, defines, preprocessed);
+
+        var cachedSpirv = cache.getSpirv(key);
+        if (cachedSpirv.isPresent()) {
+            var cachedMetadata = cache.getMetadata(key);
+            if (cachedMetadata.isPresent()) {
+                String ir = cache.getIr(key).orElse("");
+                return new CompiledStage(programName, stage, key, cachedSpirv.get(),
+                        true, 0L, ir, cachedMetadata.get());
+            }
+            // Metadata missing/corrupt: fall through and recompile so the
+            // render bridge always receives complete binding information.
+        }
+
+        long startNanos = System.nanoTime();
+        IrModule module = GlslParser.parse(preprocessed, stage);
+        SemanticAnalyzer.analyze(module);
+        byte[] spirv = SpirvCompiler.compile(module);
+        if (!ShaderDiskCache.isValidSpirv(spirv)) {
+            throw new ShaderCompileException("SPIR-V emitter produced invalid output ("
+                    + (spirv == null ? 0 : spirv.length) + " bytes)", sourceFile, 0);
+        }
+        StageMetadata metadata = buildMetadata(module);
+        if (!preprocessed.outputTargets().isEmpty()) {
+            metadata = metadata.withOutputTargets(preprocessed.outputTargets());
+        }
+        long millis = (System.nanoTime() - startNanos) / 1_000_000L;
+        String irText = IrTextWriter.write(module);
+
+        cache.putSpirv(key, spirv);
+        cache.putMetadata(key, metadata);
+        cache.putIr(key, irText);
+        return new CompiledStage(programName, stage, key, spirv, false, millis, irText, metadata);
+    }
+
+    // ---- Whole pack ------------------------------------------------------
+
+    public CompiledShaderPack compilePack(ShaderPack pack) {
+        return compilePack(pack, () -> false, null);
+    }
+
+    public CompiledShaderPack compilePack(ShaderPack pack, BooleanSupplier cancelled) {
+        return compilePack(pack, cancelled, null);
+    }
+
+    /**
+     * Compiles every supported stage of {@code pack}. Individual stage
+     * failures are collected in {@link CompiledShaderPack#errors()} and never
+     * abort compilation of other programs. When {@code cancelled} becomes
+     * {@code true}, compilation stops after the current stage.
+     */
+    public CompiledShaderPack compilePack(ShaderPack pack, BooleanSupplier cancelled,
+                                          Consumer<StageProgress> progress) {
+        long startNanos = System.nanoTime();
+        String packId = pack == null ? "" : pack.id();
+        List<CompiledProgram> programs = new ArrayList<>();
+        List<CompileError> errors = new ArrayList<>();
+        int cachedStages = 0;
+        int compiledStages = 0;
+        int failedStages = 0;
+        boolean wasCancelled = false;
+
+        if (pack == null) {
+            return new CompiledShaderPack("", null, programs, errors, 0, 0, 0, 0,
+                    (System.nanoTime() - startNanos) / 1_000_000L, false);
+        }
+        List<ShaderProgram> enabledPrograms = new ArrayList<>();
+        int totalStages = 0;
+        for (ShaderProgram program : pack.supportedPrograms()) {
+            if (!isProgramEnabled(pack, config, program)) {
+                continue;
+            }
+            enabledPrograms.add(program);
+            for (ProgramStage stage : program.sourceFiles().keySet()) {
+                if (stage.supportedByVulkanBackend()) {
+                    totalStages++;
+                }
+            }
+        }
+
+        CrythstShader.LOGGER.info("Compiling shader pack {} ({})", pack.id(), pack.format().displayName());
+        try (PackSource source = pack.openSource()) {
+            outer:
+            for (ShaderProgram program : enabledPrograms) {
+                if (isCancelled(cancelled)) {
+                    wasCancelled = true;
+                    break;
+                }
+                EnumMap<ProgramStage, CompiledStage> stageMap = new EnumMap<>(ProgramStage.class);
+                for (Map.Entry<ProgramStage, String> entry : program.sourceFiles().entrySet()) {
+                    ProgramStage stage = entry.getKey();
+                    String sourceFile = entry.getValue();
+                    if (!stage.supportedByVulkanBackend()) {
+                        continue;
+                    }
+                    if (isCancelled(cancelled)) {
+                        wasCancelled = true;
+                        break outer;
+                    }
+                    try {
+                        CompiledStage compiled = compileStage(pack, source, program.name(), stage,
+                                sourceFile, config);
+                        stageMap.put(stage, compiled);
+                        if (compiled.fromCache()) {
+                            cachedStages++;
+                        } else {
+                            compiledStages++;
+                        }
+                        if (progress != null) {
+                            int completed = cachedStages + compiledStages + failedStages;
+                            progress.accept(new StageProgress(program.name(), stage.name(),
+                                    totalStages, completed, cachedStages, compiledStages,
+                                    failedStages, program.name(), stage.name(), null));
+                        }
+                    } catch (Throwable failure) {
+                        failedStages++;
+                        CompileError error = toError(program.name(), stage, sourceFile, failure);
+                        errors.add(error);
+                        CrythstShader.LOGGER.warn("Shader compile failed: {}", error.describe());
+                        if (progress != null) {
+                            int completed = cachedStages + compiledStages + failedStages;
+                            progress.accept(new StageProgress(program.name(), stage.name(),
+                                    totalStages, completed, cachedStages, compiledStages,
+                                    failedStages, program.name(), stage.name(), error.describe()));
+                        }
+                    }
+                }
+                if (!stageMap.isEmpty()) {
+                    programs.add(new CompiledProgram(program.name(), program.kind(), stageMap));
+                }
+            }
+        } catch (Throwable failure) {
+            failedStages++;
+            CompileError error = toError("", null, "", failure);
+            errors.add(error);
+            CrythstShader.LOGGER.warn("Shader compile failed: {}", error.describe());
+        }
+
+        long totalMillis = (System.nanoTime() - startNanos) / 1_000_000L;
+        CompiledShaderPack result = new CompiledShaderPack(packId, pack, programs, errors,
+                totalStages, cachedStages, compiledStages, failedStages, totalMillis, wasCancelled);
+        CrythstShader.LOGGER.info("Shader pack {} finished in {} ms: {} stages ({} cached, {} compiled, {} failed){}",
+                packId, totalMillis, totalStages, cachedStages, compiledStages, failedStages,
+                wasCancelled ? " [cancelled]" : "");
+        return result;
+    }
+
+    private static boolean isCancelled(BooleanSupplier cancelled) {
+        return cancelled != null && cancelled.getAsBoolean();
+    }
+
+    private static CompileError toError(String programName, ProgramStage stage,
+                                        String sourceFile, Throwable failure) {
+        String file = sourceFile;
+        int line = -1;
+        String message;
+        if (failure instanceof ShaderCompileException compileFailure) {
+            if (compileFailure.file() != null && !compileFailure.file().isEmpty()) {
+                file = compileFailure.file();
+            }
+            if (compileFailure.line() > 0) {
+                line = compileFailure.line();
+            }
+            message = compileFailure.getMessage();
+        } else {
+            message = failure.getClass().getSimpleName()
+                    + (failure.getMessage() == null ? "" : ": " + failure.getMessage());
+        }
+        Throwable cause = failure.getCause();
+        if (cause != null) {
+            message += " (caused by " + cause.getClass().getSimpleName()
+                    + (cause.getMessage() == null ? "" : ": " + cause.getMessage()) + ")";
+        }
+        return new CompileError(programName == null ? "" : programName, stage,
+                file == null ? "" : file, line, message);
+    }
+}

@@ -1,0 +1,111 @@
+plugins {
+    id 'java-library'
+    id 'net.fabricmc.fabric-loom' version '1.20.2'
+}
+
+group = 'io.mikaple.crythst.shader'
+version = project.mod_version
+
+base {
+    archivesName = "crythst-shader-${minecraft_version}"
+}
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(java_version as int)
+    withSourcesJar()
+}
+
+repositories {
+    mavenCentral()
+    maven {
+        name = 'Fabric'
+        url = 'https://maven.fabricmc.net/'
+    }
+    maven {
+        name = 'JitPack'
+        url = 'https://jitpack.io'
+    }
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${minecraft_version}"
+
+    implementation "net.fabricmc:fabric-loader:${fabric_loader_version}"
+    implementation "net.fabricmc.fabric-api:fabric-api:${fabric_version}"
+
+    // Crythst core library dependency. Default points at the sibling checkout's built jar.
+    def crythstJar = providers.gradleProperty('crythst_jar').getOrElse(
+            "${rootDir}/../Crythst/build/libs/crythst-${minecraft_version}-${crythst_version}.jar")
+    if (!file(crythstJar).isFile()) {
+        throw new GradleException(
+                "Crythst development jar not found: ${crythstJar}\n" +
+                        "Build it with: (cd ../Crythst && ./glasew jar)\n" +
+                        "or pass -Pcrythst_jar=/absolute/path/to/crythst.jar")
+    }
+    implementation files(crythstJar)
+
+    // JOML ships with Minecraft; it is part of our public API.
+    api "org.joml:joml:1.10.8"
+
+    testImplementation platform('org.junit:junit-bom:5.11.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+loom {
+    mods {
+        crythst_shader {
+            sourceSet sourceSets.main
+        }
+    }
+    runs {
+        client {
+            client()
+            name = 'Crythst Shader Client'
+            runDir = 'runs/client'
+            vmArgs '-Xms512m', '-Xmx2G'
+        }
+        server {
+            server()
+            name = 'Crythst Shader Server'
+            runDir = 'runs/server'
+            vmArgs '-Xms512m', '-Xmx2G'
+            environment 'CRYTHST_SHADER_DISABLE_CLIENT', 'true'
+        }
+    }
+}
+
+tasks.named('processResources').configure {
+    def properties = [
+            version              : project.version,
+            mod_id               : project.mod_id,
+            mod_name             : project.mod_name,
+            mod_author           : project.mod_author,
+            description          : project.description,
+            license              : project.license,
+            minecraft_version    : project.minecraft_version,
+            fabric_loader_version: project.fabric_loader_version,
+            fabric_version       : project.fabric_version,
+            crythst_version      : project.crythst_version
+    ]
+    inputs.properties(properties)
+    filesMatching(['fabric.mod.json']) {
+        expand properties
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = java_version as int
+    options.encoding = 'UTF-8'
+}
+
+jar {
+    from('LICENSE') {
+        rename { 'LICENSE-crythst-shader' }
+    }
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+
+test {
+    useJUnitPlatform()
+}
