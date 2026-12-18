@@ -1948,15 +1948,15 @@ public final class ShaderRenderRuntime {
                     .append(info.name()).append(";\n");
         }
         glsl.append("void main() {\n");
-        glsl.append("  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n");
-        glsl.append("  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n");
-        glsl.append("  vec2 uv = p;\n");
+        glsl.append("  vec2 crythstP = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n");
+        glsl.append("  gl_Position = vec4(crythstP * 2.0 - 1.0, 0.0, 1.0);\n");
+        glsl.append("  vec2 crythstFullscreenUV = crythstP;\n");
         for (StageMetadata.InterfaceInfo info : inputs) {
             String type = info.typeName();
             String value = switch (type) {
-                case "vec2" -> "uv";
-                case "vec3" -> "vec3(uv, 0.0)";
-                case "vec4" -> "vec4(uv, 0.0, 1.0)";
+                case "vec2" -> "crythstFullscreenUV";
+                case "vec3" -> "vec3(crythstFullscreenUV, 0.0)";
+                case "vec4" -> "vec4(crythstFullscreenUV, 0.0, 1.0)";
                 case "float" -> "0.5";
                 case "bool" -> "false";
                 default -> type + "(0.0)";
