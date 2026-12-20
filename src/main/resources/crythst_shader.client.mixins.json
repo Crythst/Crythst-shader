@@ -15,7 +15,13 @@
     "ModelBlockRendererMixin",
     "SectionBufferBuilderMixin",
     "SectionCompilerMixin",
-    "CompiledSectionMeshMixin"
+    "CompiledSectionMeshMixin",
+    "TerrainAltModelBlockRendererMixin",
+    "VulkanConstMixin",
+    "VulkanGpuTextureViewMixin",
+    "VulkanCommandEncoderAccessor",
+    "VulkanRenderPassStorageMixin",
+    "PipelineValidatorMixin"
   ],
   "injectors": {
     "defaultRequire": 1

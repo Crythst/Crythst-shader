@@ -30,6 +30,11 @@ public enum ProgramKind {
         if (name.equals("prepare") || name.startsWith("prepare")) {
             return PREPARE;
         }
+        // Iris/OptiFine begin/begin1 compute programs run every frame before
+        // geometry to update persistent SSBOs and auxiliary textures.
+        if (name.equals("begin") || name.startsWith("begin")) {
+            return PREPARE;
+        }
         if (name.startsWith("shadowcomp")) {
             return SHADOWCOMP;
         }

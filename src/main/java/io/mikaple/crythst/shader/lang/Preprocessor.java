@@ -40,7 +40,7 @@ public final class Preprocessor {
     private final Set<String> includedFiles = new LinkedHashSet<>();
     private final List<Integer> outputTargets = new ArrayList<>();
     private static final Pattern TARGET_DIRECTIVE = Pattern.compile(
-            "(?:RENDERTARGETS|DRAWBUFFERS)\\s*:\\s*([0-9A-Fa-f,\\s]+)");
+            "(RENDERTARGETS|DRAWBUFFERS)\\s*:\\s*([0-9A-Fa-f,\\s]+)");
     private String entryFile;
     private int version = 120;
     private boolean es;
@@ -137,49 +137,59 @@ public final class Preprocessor {
         }
     }
 
-    private void collectOutputTargets(String raw) {
-        int index = 0;
-        while (true) {
-            int start = raw.indexOf("/*", index);
-            if (start < 0) {
-                break;
-            }
-            int end = raw.indexOf("*/", start + 2);
-            if (end < 0) {
-                break;
-            }
-            String comment = raw.substring(start + 2, end);
-            Matcher matcher = TARGET_DIRECTIVE.matcher(comment);
-            if (matcher.find()) {
-                String spec = matcher.group(1).replaceAll("\\s+", "");
-                List<Integer> parsed = new ArrayList<>();
-                boolean any = false;
-                if (spec.contains(",")) {
-                    for (String part : spec.split(",")) {
-                        if (part.isEmpty()) continue;
-                        try {
-                            parsed.add(Integer.parseInt(part, 16));
-                            any = true;
-                        } catch (NumberFormatException ignored) {
-                        }
-                    }
-                } else {
-                    for (int i = 0; i < spec.length(); i++) {
-                        char c = spec.charAt(i);
-                        if (Character.isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-                            parsed.add(Character.digit(c, 16));
-                            any = true;
-                        }
-                    }
-                }
-                if (any) {
-                    outputTargets.clear();
-                    outputTargets.addAll(parsed);
+    private void applyOutputTargetSpec(String specText, String directive) {
+        if (specText == null) {
+            return;
+        }
+        String spec = specText.replaceAll("\\s+", "");
+        List<Integer> parsed = new ArrayList<>();
+        boolean any = false;
+        boolean drawBuffers = directive != null && directive.equalsIgnoreCase("DRAWBUFFERS");
+        if (drawBuffers && !spec.contains(",")) {
+            // Legacy OptiFine DRAWBUFFERS packs one hex digit per target
+            // (e.g. "0123" -> 0, 1, 2, 3).
+            for (int i = 0; i < spec.length(); i++) {
+                char c = spec.charAt(i);
+                if (Character.isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+                    parsed.add(Character.digit(c, 16));
+                    any = true;
                 }
             }
-            index = end + 2;
+        } else if (!spec.contains(",") && spec.length() > 1
+                && spec.chars().allMatch(Character::isDigit)
+                && Integer.parseInt(spec, 10) <= 15) {
+            // RENDERTARGETS uses decimal indices; a bare "11" means colortex11.
+            parsed.add(Integer.parseInt(spec, 10));
+            any = true;
+        } else {
+            for (String part : spec.split(",")) {
+                if (part.isEmpty()) continue;
+                Integer target = parseTargetToken(part);
+                if (target != null) {
+                    parsed.add(target);
+                    any = true;
+                }
+            }
+        }
+        if (any) {
+            outputTargets.clear();
+            outputTargets.addAll(parsed);
         }
     }
+
+    private static Integer parseTargetToken(String part) {
+        try {
+            return Integer.parseInt(part, 10);
+        } catch (NumberFormatException ignored) {
+            try {
+                return Integer.parseInt(part, 16);
+            } catch (NumberFormatException ignoredToo) {
+                return null;
+            }
+        }
+    }
+
+    private static final String TARGET_MARKER = "#crythst_rendertargets ";
 
     private void processFile(String file, String raw, StringBuilder out,
                              Deque<String> includeStack, int depth) {
@@ -191,7 +201,6 @@ public final class Preprocessor {
         }
         includedFiles.add(file);
         includeStack.push(file);
-        collectOutputTargets(raw);
         try {
             String text = spliceAndStripComments(raw);
             String[] lines = text.split("\n", -1);
@@ -201,6 +210,19 @@ public final class Preprocessor {
                 int lineNo = index + 1;
                 String line = lines[index];
                 String trimmed = line.strip();
+                if (trimmed.startsWith("#crythst_rendertargets")) {
+                    if (isActive(conditionals)) {
+                        String marker = trimmed.substring("#crythst_rendertargets".length()).trim();
+                        int colon = marker.indexOf(':');
+                        if (colon > 0) {
+                            applyOutputTargetSpec(marker.substring(colon + 1), marker.substring(0, colon));
+                        } else {
+                            applyOutputTargetSpec(marker, "RENDERTARGETS");
+                        }
+                    }
+                    out.append('\n');
+                    continue;
+                }
                 if (trimmed.startsWith("#")) {
                     flushPending(out, pending);
                     handleDirective(file, lineNo, trimmed.substring(1).strip(), out,
@@ -317,10 +339,12 @@ public final class Preprocessor {
                 switch (command) {
                     case "define" -> defineDirective(file, lineNo, rest);
                     case "undef" -> {
+                        // Locked option macros ignore source #define (user
+                        // configuration wins), but #undef inside settings.glsl
+                        // is meaningful (for example PARALLAX is disabled when
+                        // NORMAL_MAPPING is off).
                         String undefName = firstWord(rest);
-                        if (!lockedMacros.contains(undefName)) {
-                            macros.remove(undefName);
-                        }
+                        macros.remove(undefName);
                     }
                     case "include", "moj_import" -> {
                         String requested = parseIncludePath(rest);
@@ -483,16 +507,33 @@ public final class Preprocessor {
                 }
             } else if (c == '/' && i + 1 < length && text.charAt(i + 1) == '*') {
                 i += 2;
-                out.append(' ');
+                int commentStart = i;
                 while (i < length) {
                     if (text.charAt(i) == '*' && i + 1 < length && text.charAt(i + 1) == '/') {
-                        i += 2;
                         break;
                     }
-                    if (text.charAt(i) == '\n') {
+                    i++;
+                }
+                String comment = text.substring(commentStart, Math.min(i, length));
+                int commentNewlines = 0;
+                for (int k = 0; k < comment.length(); k++) {
+                    if (comment.charAt(k) == '\n') {
+                        commentNewlines++;
+                    }
+                }
+                Matcher matcher = TARGET_DIRECTIVE.matcher(comment);
+                out.append(' ');
+                if (matcher.find()) {
+                    out.append('\n').append(TARGET_MARKER)
+                            .append(matcher.group(1).toLowerCase(Locale.ROOT)).append(':')
+                            .append(matcher.group(2).replaceAll("\\s+", "")).append('\n');
+                } else {
+                    for (int k = 0; k < commentNewlines; k++) {
                         out.append('\n');
                     }
-                    i++;
+                }
+                if (i + 1 < length && text.charAt(i) == '*' && text.charAt(i + 1) == '/') {
+                    i += 2;
                 }
             } else {
                 out.append(c);

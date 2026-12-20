@@ -14,6 +14,9 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 import io.mikaple.crythst.shader.CrythstShader;
 import io.mikaple.crythst.shader.compile.StageMetadata;
 import io.mikaple.crythst.shader.mixin.client.StagedDrawAccessor;
+import net.fabricmc.fabric.api.client.renderer.v1.mesh.QuadView;
+import com.mojang.blaze3d.vertex.QuadInstance;
+import net.minecraft.util.ARGB;
 import net.minecraft.client.renderer.StagedVertexBuffer;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.rendertype.PreparedRenderType;
@@ -21,7 +24,10 @@ import net.minecraft.client.renderer.DynamicGpuData;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.EnumMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -79,6 +85,13 @@ public final class GeometryCapture {
 
     private static volatile GeometryData.VertexLayout activeLayout;
     private static volatile boolean captureEnabled;
+    public static final java.util.concurrent.atomic.AtomicInteger DBG_TERRAIN_CALLS = new java.util.concurrent.atomic.AtomicInteger();
+    public static final java.util.concurrent.atomic.AtomicInteger DBG_TERRAIN_OFF = new java.util.concurrent.atomic.AtomicInteger();
+    public static final java.util.concurrent.atomic.AtomicInteger DBG_TERRAIN_NOINFO = new java.util.concurrent.atomic.AtomicInteger();
+    public static final java.util.concurrent.atomic.AtomicInteger DBG_STAGED_CALLS = new java.util.concurrent.atomic.AtomicInteger();
+    public static final java.util.concurrent.atomic.AtomicInteger DBG_STAGED_PENDING = new java.util.concurrent.atomic.AtomicInteger();
+    public static final java.util.concurrent.atomic.AtomicInteger DBG_RT_CALLS = new java.util.concurrent.atomic.AtomicInteger();
+    public static final java.util.concurrent.atomic.AtomicInteger DBG_RT_MISSING = new java.util.concurrent.atomic.AtomicInteger();
 
     private final static List<RenderTypeDraw> RENDER_TYPE_DRAWS = new ArrayList<>();
     private final static List<TerrainDraw> TERRAIN_DRAWS = new ArrayList<>();
@@ -90,6 +103,181 @@ public final class GeometryCapture {
             new IdentityHashMap<>();
     private static final Map<Object, GeometryData.SourceMesh> MESH_SOURCES =
             java.util.Collections.synchronizedMap(new IdentityHashMap<>());
+
+    private static final ThreadLocal<Deque<Map<ChunkSectionLayer, List<GeometryData.QuadCapture>>>>
+            INDIGO_COMPILE_CONTEXTS = ThreadLocal.withInitial(ArrayDeque::new);
+    public static final java.util.concurrent.atomic.AtomicInteger DBG_COMPILE =
+            new java.util.concurrent.atomic.AtomicInteger();
+    public static final java.util.concurrent.atomic.AtomicInteger DBG_INDIGO =
+            new java.util.concurrent.atomic.AtomicInteger();
+    public static final java.util.concurrent.atomic.AtomicInteger DBG_INDIGO_SKIP =
+            new java.util.concurrent.atomic.AtomicInteger();
+    public static final java.util.concurrent.atomic.AtomicInteger DBG_CONSUME =
+            new java.util.concurrent.atomic.AtomicInteger();
+    public static final java.util.concurrent.atomic.AtomicInteger DBG_LIGHT_LOG =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    /** Starts collecting Indigo-emitted terrain quads for this SectionCompiler.compile call. */
+    public static void beginCompileContext() {
+        INDIGO_COMPILE_CONTEXTS.get().push(new EnumMap<>(ChunkSectionLayer.class));
+    }
+
+    /** Finishes the current SectionCompiler.compile capture context. */
+    public static void endCompileContext() {
+        Deque<Map<ChunkSectionLayer, List<GeometryData.QuadCapture>>> stack = INDIGO_COMPILE_CONTEXTS.get();
+        if (!stack.isEmpty()) {
+            stack.pop();
+        }
+        if (stack.isEmpty()) {
+            INDIGO_COMPILE_CONTEXTS.remove();
+        }
+    }
+
+    /** Captures one transformed Indigo terrain quad before it reaches SectionBufferBuilder. */
+    public static void captureIndigoQuad(QuadView quad, org.joml.Vector3f offset,
+                                         QuadInstance instance, int mcEntity) {
+        if (quad == null || offset == null || instance == null) {
+            return;
+        }
+        try {
+            ChunkSectionLayer layer = quad.chunkLayer();
+            if (layer == null) {
+                return;
+            }
+            Deque<Map<ChunkSectionLayer, List<GeometryData.QuadCapture>>> stack = INDIGO_COMPILE_CONTEXTS.get();
+            Map<ChunkSectionLayer, List<GeometryData.QuadCapture>> context = stack.peek();
+            if (context == null) {
+                if (DBG_INDIGO_SKIP.incrementAndGet() <= 8) {
+                    CrythstShader.LOGGER.warn("Crythst indigo quad without compile context layer={} thread={}",
+                            layer, Thread.currentThread().getName());
+                }
+                return;
+            }
+            GeometryData.QuadCapture capture = new GeometryData.QuadCapture();
+            float minU = Float.MAX_VALUE, minV = Float.MAX_VALUE;
+            float maxU = -Float.MAX_VALUE, maxV = -Float.MAX_VALUE;
+            int color = instance.getColor();
+            for (int corner = 0; corner < 4; corner++) {
+                int p = corner * 3;
+                capture.positions[p] = quad.x(corner) + offset.x;
+                capture.positions[p + 1] = quad.y(corner) + offset.y;
+                capture.positions[p + 2] = quad.z(corner) + offset.z;
+                float u = quad.u(corner);
+                float v = quad.v(corner);
+                int uv = corner * 2;
+                capture.uvs[uv] = u;
+                capture.uvs[uv + 1] = v;
+                minU = Math.min(minU, u);
+                minV = Math.min(minV, v);
+                maxU = Math.max(maxU, u);
+                maxV = Math.max(maxV, v);
+                int brightness = instance.getBrightness(corner) & 0xFF;
+                int scaled = ARGB.scaleRGB(color, brightness);
+                int c = corner * 4;
+                capture.colors[c] = ARGB.red(scaled) / 255f;
+                capture.colors[c + 1] = ARGB.green(scaled) / 255f;
+                capture.colors[c + 2] = ARGB.blue(scaled) / 255f;
+                capture.colors[c + 3] = ARGB.alpha(scaled) / 255f;
+                int lm = quad.lightmap(corner);
+                int light = (lm & 0xFF) | ((lm >>> 8) & 0xFF00);
+                int l = corner * 2;
+                capture.lights[l] = light & 0xFF;
+                capture.lights[l + 1] = (light >> 8) & 0xFF;
+                if (corner == 0 && DBG_LIGHT_LOG.incrementAndGet() <= 4) {
+                    CrythstShader.LOGGER.info("Crythst indigo light raw=0x{} captured=({},{}) uv=({},{})",
+                            Integer.toHexString(lm), (int) capture.lights[l], (int) capture.lights[l + 1],
+                            quad.u(corner), quad.v(corner));
+                }
+            }
+            capture.midU = (minU + maxU) * 0.5f;
+            capture.midV = (minV + maxV) * 0.5f;
+            org.joml.Vector3fc normal = quad.faceNormal();
+            float nx = normal == null ? 0f : normal.x();
+            float ny = normal == null ? 0f : normal.y();
+            float nz = normal == null ? 0f : normal.z();
+            float nlen = (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
+            if (nlen < 1e-6f) {
+                net.minecraft.core.Direction face = quad.nominalFace();
+                if (face == null) {
+                    face = net.minecraft.core.Direction.UP;
+                }
+                nx = face.getStepX();
+                ny = face.getStepY();
+                nz = face.getStepZ();
+                nlen = 1f;
+            }
+            capture.nx = nx / nlen;
+            capture.ny = ny / nlen;
+            capture.nz = nz / nlen;
+            float e1x = capture.positions[3] - capture.positions[0];
+            float e1y = capture.positions[4] - capture.positions[1];
+            float e1z = capture.positions[5] - capture.positions[2];
+            float e2x = capture.positions[6] - capture.positions[0];
+            float e2y = capture.positions[7] - capture.positions[1];
+            float e2z = capture.positions[8] - capture.positions[2];
+            float du1 = capture.uvs[2] - capture.uvs[0];
+            float dv1 = capture.uvs[3] - capture.uvs[1];
+            float du2 = capture.uvs[4] - capture.uvs[0];
+            float dv2 = capture.uvs[5] - capture.uvs[1];
+            float det = du1 * dv2 - du2 * dv1;
+            float tx, ty, tz;
+            if (Math.abs(det) > 1e-8f) {
+                float inv = 1f / det;
+                tx = (e1x * dv2 - e2x * dv1) * inv;
+                ty = (e1y * dv2 - e2y * dv1) * inv;
+                tz = (e1z * dv2 - e2z * dv1) * inv;
+            } else {
+                tx = 1f;
+                ty = 0f;
+                tz = 0f;
+            }
+            float len = (float) Math.sqrt(tx * tx + ty * ty + tz * tz);
+            if (len > 1e-6f) {
+                tx /= len;
+                ty /= len;
+                tz /= len;
+            } else {
+                tx = 1f;
+                ty = 0f;
+                tz = 0f;
+            }
+            float dot = tx * capture.nx + ty * capture.ny + tz * capture.nz;
+            tx -= capture.nx * dot;
+            ty -= capture.ny * dot;
+            tz -= capture.nz * dot;
+            len = (float) Math.sqrt(tx * tx + ty * ty + tz * tz);
+            if (len > 1e-6f) {
+                capture.tx = tx / len;
+                capture.ty = ty / len;
+                capture.tz = tz / len;
+            } else {
+                capture.tx = 1f;
+                capture.ty = 0f;
+                capture.tz = 0f;
+            }
+            capture.tw = 1f;
+            capture.mcEntity = mcEntity;
+            context.computeIfAbsent(layer, ignored -> new ArrayList<>()).add(capture);
+        } catch (Throwable error) {
+            if (DBG_INDIGO_SKIP.incrementAndGet() <= 8) {
+                CrythstShader.LOGGER.warn("Crythst indigo capture failed", error);
+            }
+        }
+    }
+
+    /** Takes all Indigo-emitted quads for a layer from the active compile context. */
+    public static List<GeometryData.QuadCapture> consumeIndigoQuads(ChunkSectionLayer layer) {
+        if (layer == null) {
+            return List.of();
+        }
+        Map<ChunkSectionLayer, List<GeometryData.QuadCapture>> context =
+                INDIGO_COMPILE_CONTEXTS.get().peek();
+        if (context == null) {
+            return List.of();
+        }
+        List<GeometryData.QuadCapture> quads = context.remove(layer);
+        return quads == null ? List.of() : quads;
+    }
 
     public record ChunkSectionInfoView(int x, int y, int z) {
     }
@@ -205,6 +393,8 @@ public final class GeometryCapture {
 
     public static void captureStagedDraws(List<StagedVertexBuffer.Draw> draws) {
         PENDING.clear();
+        DBG_STAGED_CALLS.incrementAndGet();
+        if (draws != null) { DBG_STAGED_PENDING.addAndGet(draws.size()); }
         if (!isEnabled() || draws == null || draws.isEmpty()) {
             return;
         }
@@ -335,11 +525,13 @@ public final class GeometryCapture {
 
     public static void captureRenderType(String name, List<PreparedRenderType.Texture> textures,
                                          StagedVertexBuffer.ExecuteInfo info) {
+        DBG_RT_CALLS.incrementAndGet();
         if (!isEnabled() || info == null) {
             return;
         }
         StagedBuffer converted = STAGED.get(new StagedKey(info.vertexBuffer(), info.baseVertex()));
         if (converted == null) {
+            DBG_RT_MISSING.incrementAndGet();
             return;
         }
         Map<String, TextureRef> refs = new LinkedHashMap<>();
@@ -392,6 +584,8 @@ public final class GeometryCapture {
                                                GpuBufferSlice[] chunkSectionInfos,
                                                GpuBuffer defaultIndexBuffer,
                                                IndexType defaultIndexType) {
+        DBG_TERRAIN_CALLS.incrementAndGet();
+        if (!isEnabled()) { DBG_TERRAIN_OFF.incrementAndGet(); }
         if (!isEnabled() || draw == null || draw.indexCount() <= 0) {
             return;
         }
@@ -424,6 +618,7 @@ public final class GeometryCapture {
             // Fallback: decode directly if the section UBO happens to be mappable.
             info = decodeSectionInfo(slice);
         }
+        if (info == null) { DBG_TERRAIN_NOINFO.incrementAndGet(); }
         if (info != null) {
             IndexType type = groupIndexType != null ? groupIndexType : defaultIndexType;
             captureTerrainDraw(layer, info, customIndexBuffer,

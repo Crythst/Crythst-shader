@@ -59,6 +59,7 @@ public final class SpirvCompiler {
     private static final int OP_FUNCTION_END = 56;
     private static final int OP_FUNCTION_CALL = 57;
     private static final int OP_VARIABLE = 59;
+    private static final int OP_IMAGE_TEXEL_POINTER = 60;
     private static final int OP_LOAD = 61;
     private static final int OP_STORE = 62;
     private static final int OP_ACCESS_CHAIN = 65;
@@ -86,6 +87,10 @@ public final class SpirvCompiler {
     private static final int OP_IMAGE_QUERY_SIZE = 104;
     private static final int OP_IMAGE_QUERY_LOD = 105;
     private static final int OP_IMAGE_QUERY_LEVELS = 106;
+    private static final int OP_ATOMIC_S_MIN = 236;
+    private static final int OP_ATOMIC_U_MIN = 237;
+    private static final int OP_ATOMIC_S_MAX = 238;
+    private static final int OP_ATOMIC_U_MAX = 239;
     private static final int OP_CONVERT_F_TO_U = 109;
     private static final int OP_CONVERT_F_TO_S = 110;
     private static final int OP_CONVERT_S_TO_F = 111;
@@ -166,6 +171,7 @@ public final class SpirvCompiler {
 
     // ---- Enumerants ------------------------------------------------------
     private static final int SC_UNIFORM_CONSTANT = 0;
+    private static final int SC_IMAGE = 11;
     private static final int SC_INPUT = 1;
     private static final int SC_UNIFORM = 2;
     private static final int SC_OUTPUT = 3;
@@ -618,16 +624,15 @@ public final class SpirvCompiler {
      * to keep the rest of the pack runnable.
      */
     private static int compatibilityDim(IrType.SamplerInfo info) {
-        boolean cube = info.keyword() != null && info.keyword().contains("Cube");
-        if (info.dim() == 3 && !cube) {
-            return 2;
-        }
+        // Real 3D sampled images are supported by the Vulkan backend (custom
+        // 3D LUT textures are bound as VK_IMAGE_VIEW_TYPE_3D).
         return info.dim();
     }
 
     private int[] samplerImageTypes(IrType.SamplerInfo info) {
         int sampledScalar = scalarTypeId(info.sampledType());
         boolean cube = info.keyword() != null && info.keyword().contains("Cube");
+        boolean storage = info.isImage();
         int compatDim = compatibilityDim(info);
         int dim;
         if (compatDim == 1) {
@@ -643,21 +648,36 @@ public final class SpirvCompiler {
         }
         int arrayed = info.arrayed() ? 1 : 0;
         int depth = info.shadow() ? 1 : 0;
-        int format = 0;
-        String key = sampledScalar + ":" + dim + ":" + depth + ":" + arrayed + ":" + format;
+        int format = storage ? info.imageFormat() : 0;
+        int sampled = storage ? 2 : 1;
+        String key = sampledScalar + ":" + dim + ":" + depth + ":" + arrayed + ":"
+                + sampled + ":" + format;
         int[] existing = samplerImageTypeIds.get(key);
         if (existing != null) {
             return existing;
         }
+        if (storage) {
+            if (format != 0) {
+                extraCapabilities.add(49); // StorageImageExtendedFormats
+            } else {
+                // GLSL storage images declared without a layout format use
+                // Unknown format and require the WithoutFormat capabilities.
+                extraCapabilities.add(55); // StorageImageReadWithoutFormat
+                extraCapabilities.add(56); // StorageImageWriteWithoutFormat
+            }
+        }
         int imageId = allocId();
-        // Storage images are lowered to sampled images for descriptor/pipeline
-        // compatibility with RenderPearl's combined-image-sampler bindings.
         addTypeResultInstr(OP_TYPE_IMAGE, imageId, sampledScalar, dim, depth, arrayed, 0,
-                1, format);
+                sampled, format);
         name(imageId, "image:" + (info.keyword() == null ? key : info.keyword()));
-        int sampledId = allocId();
-        addTypeResultInstr(OP_TYPE_SAMPLED_IMAGE, sampledId, imageId);
-        name(sampledId, "sampledImage:" + (info.keyword() == null ? key : info.keyword()));
+        int sampledId;
+        if (storage) {
+            sampledId = imageId;
+        } else {
+            sampledId = allocId();
+            addTypeResultInstr(OP_TYPE_SAMPLED_IMAGE, sampledId, imageId);
+            name(sampledId, "sampledImage:" + (info.keyword() == null ? key : info.keyword()));
+        }
         int[] res = new int[]{imageId, sampledId};
         samplerImageTypeIds.put(key, res);
         return res;
@@ -698,7 +718,10 @@ public final class SpirvCompiler {
             if (type.sampler() == null) {
                 throw new ShaderCompileException("sampler type without sampler info");
             }
-            // Storage image variables are exposed as combined image samplers.
+            // Storage images use a plain OpTypeImage; samplers use OpTypeSampledImage.
+            if (type.sampler().isImage()) {
+                return imageTypeId(type.sampler());
+            }
             return sampledImageTypeId(type.sampler());
         }
         if (type.isStruct()) {
@@ -3546,7 +3569,23 @@ public final class SpirvCompiler {
                 int e0 = convert(v[0], args.get(0).type, resultType);
                 int e1 = convert(v[1], args.get(1).type, resultType);
                 int x = convert(v[2], args.get(2).type, resultType);
-                return extInst(GLSL_SMOOTH_STEP, resultType, e0, e1, x);
+                // Lower inline instead of GLSL.std.450 SmoothStep. SPIR-V leaves
+                // the result undefined when edge0 >= edge1, and some Vulkan
+                // drivers return 0 there. Shader packs such as Revelation rely on
+                // smoothstep(12.0, 2.0, x) yielding 1 for x == 0.
+                int type = typeId(resultType);
+                int denom = emitResult(OP_F_SUB, type, e1, e0);
+                int num = emitResult(OP_F_SUB, type, x, e0);
+                int div = emitResult(OP_F_DIV, type, num, denom);
+                int zero = zeroConstant(resultType);
+                int one = splatVector(resultType, baseConstant(IrType.Base.FLOAT, 1));
+                int t = extInst(GLSL_F_CLAMP, resultType, div, zero, one);
+                int t2 = emitResult(OP_F_MUL, type, t, t);
+                int three = splatVector(resultType, baseConstant(IrType.Base.FLOAT, 3));
+                int two = splatVector(resultType, baseConstant(IrType.Base.FLOAT, 2));
+                int twoT = emitResult(OP_F_MUL, type, two, t);
+                int curve = emitResult(OP_F_SUB, type, three, twoT);
+                return emitResult(OP_F_MUL, type, t2, curve);
             }
             case "pow": {
                 int[] v = evalArgs(args);
@@ -4145,19 +4184,24 @@ public final class SpirvCompiler {
             throw new ShaderCompileException(name + " first argument must be an image", module.name, call.line);
         }
         IrType.SamplerInfo info = imageType.sampler();
-        int sampledValue = vals[0];
-        if (name.equals("imageStore")) {
-            // Storage writes cannot be represented with RenderPearl's pipeline
-            // bindings; keep evaluation side effects but discard the write.
-            return 0;
-        }
-        if (name.startsWith("imageAtomic")) {
-            return zeroConstant(resultType);
-        }
-        int imageValue = emitResult(OP_IMAGE, imageTypeId(info), sampledValue);
+        int imageValue = vals[0];
         int compatDim = compatibilityDim(info);
         int baseRows = compatDim == 1 ? 1 : (compatDim == 2 ? 2 : 3);
         int coordRows = baseRows + (info.arrayed() ? 1 : 0);
+        if (name.startsWith("imageAtomic")) {
+            return lowerImageAtomic(call, args, vals, resultType, name, info, coordRows);
+        }
+        if (name.equals("imageStore")) {
+            if (args.size() < 3) {
+                throw new ShaderCompileException("imageStore requires image, coord and value",
+                        module.name, call.line);
+            }
+            int coord = coerceVector(vals[1], args.get(1).type, IrType.Base.INT, coordRows);
+            IrType texelType = IrType.vector(info.sampledType(), 4);
+            int texel = convert(vals[2], args.get(2).type, texelType);
+            emit(OP_IMAGE_WRITE, imageValue, coord, texel);
+            return 0;
+        }
         if (name.equals("imageSize")) {
             IrType queryType = IrType.vector(IrType.Base.INT, coordRows);
             usedImageQuery = true;
@@ -4165,9 +4209,43 @@ public final class SpirvCompiler {
             return reshapeIntValue(queried, queryType, resultType);
         }
         int coord = coerceVector(vals[1], args.get(1).type, IrType.Base.INT, coordRows);
-        // imageLoad -> OpImageFetch(..., Lod 0)
-        return emitResult(OP_IMAGE_FETCH, typeId(resultType),
-                imageValue, coord, IMG_OP_LOD, intConst(0));
+        // Storage image loads use OpImageRead. (All imageN variables are
+        // storage images now; keep the sampled fallback for robustness.)
+        return emitResult(OP_IMAGE_READ, typeId(resultType), imageValue, coord);
+    }
+
+    private int lowerImageAtomic(IrExpr.Call call, List<IrExpr> args, int[] vals,
+                                 IrType resultType, String name,
+                                 IrType.SamplerInfo info, int coordRows) {
+        if (args.size() < 3) {
+            throw new ShaderCompileException(name + " requires image, coord and value",
+                    module.name, call.line);
+        }
+        int coord = coerceVector(vals[1], args.get(1).type, IrType.Base.INT, coordRows);
+        int scalarType = typeId(IrType.scalar(info.sampledType()));
+        int ptrType = pointerType(SC_IMAGE, scalarType);
+        LValue imageLv = tryResolveLValue(args.get(0));
+        if (imageLv == null) {
+            throw new ShaderCompileException(name + " image operand must be addressable",
+                    module.name, call.line);
+        }
+        int texelPtr = emitResult(OP_IMAGE_TEXEL_POINTER, ptrType, imageLv.ptrId, coord, uintConst(0));
+        IrType scalarIr = IrType.scalar(info.sampledType());
+        int value = convert(vals[2], args.get(2).type, scalarIr);
+        int opcode;
+        switch (name) {
+            case "imageAtomicMin" -> opcode = info.sampledType() == IrType.Base.UINT
+                    ? OP_ATOMIC_U_MIN : OP_ATOMIC_S_MIN;
+            case "imageAtomicMax" -> opcode = info.sampledType() == IrType.Base.UINT
+                    ? OP_ATOMIC_U_MAX : OP_ATOMIC_S_MAX;
+            case "imageAtomicAdd" -> opcode = 234;
+            case "imageAtomicExchange" -> opcode = 229;
+            default -> {
+                return zeroConstant(resultType);
+            }
+        }
+        int result = emitResult(opcode, scalarType, texelPtr, uintConst(1), uintConst(0), value);
+        return convert(result, scalarIr, resultType);
     }
 
     private int builtinTextureGather(IrExpr.Call call, List<IrExpr> args, IrType resultType, String name) {

@@ -58,18 +58,41 @@ public final class GeometryData {
     }
 
     public static GpuFormat formatForType(String typeName, int[] componentsOut) {
-        String t = typeName == null ? "float" : typeName;
-        int components;
-        boolean signed;
-        boolean integer;
-        if (t.startsWith("vec") || t.startsWith("ivec") || t.startsWith("uvec") || t.startsWith("bvec")) {
-            components = t.charAt(t.length() - 1) - '0';
-            signed = t.startsWith("ivec") || t.startsWith("bvec");
-            integer = t.startsWith("ivec") || t.startsWith("uvec");
-        } else {
-            components = 1;
-            signed = t.equals("int") || t.equals("bool");
-            integer = t.equals("int") || t.equals("uint");
+        String t = typeName == null ? "float" : typeName.trim();
+        int components = 1;
+        boolean signed = false;
+        boolean integer = false;
+        String lower = t.toLowerCase(java.util.Locale.ROOT);
+        String base = lower;
+        int digitsAt = lower.length();
+        while (digitsAt > 0 && Character.isDigit(lower.charAt(digitsAt - 1))) {
+            digitsAt--;
+        }
+        if (digitsAt < lower.length()) {
+            base = lower.substring(0, digitsAt);
+            try {
+                components = Integer.parseInt(lower.substring(digitsAt));
+            } catch (NumberFormatException ignored) {
+                components = 1;
+            }
+        }
+        switch (base) {
+            case "int", "ivec" -> {
+                signed = true;
+                integer = true;
+            }
+            case "uint", "uvec" -> {
+                integer = true;
+            }
+            case "bool", "bvec" -> {
+                signed = true;
+                integer = true;
+            }
+            case "float", "double", "vec", "dvec" -> {
+            }
+            default -> {
+                // Unknown type names fall back to float scalars/vectors.
+            }
         }
         components = Math.max(1, Math.min(4, components));
         if (componentsOut != null) {
@@ -217,15 +240,15 @@ public final class GeometryData {
         }
 
         private static boolean compatible(String typeName, Slot slot) {
-            boolean inputInt = typeName.startsWith("i") || typeName.equals("int")
-                    || typeName.startsWith("u") || typeName.equals("uint") || typeName.startsWith("b");
+            int[] c = new int[1];
+            GpuFormat required = formatForType(typeName, c);
+            boolean inputInt = required.componentType() == GpuFormat.ComponentType.SINT_32
+                    || required.componentType() == GpuFormat.ComponentType.UINT_32;
             boolean slotInt = slot.format().componentType() == GpuFormat.ComponentType.SINT_32
                     || slot.format().componentType() == GpuFormat.ComponentType.UINT_32;
             if (inputInt != slotInt) {
                 return false;
             }
-            int[] c = new int[1];
-            formatForType(typeName, c);
             return c[0] <= slot.format().componentCount();
         }
 
@@ -544,6 +567,10 @@ public final class GeometryData {
         long sy = y >> 4;
         long sz = z >> 4;
         return (sx & 0x3FFFFFL) << 42 | (sz & 0x3FFFFFL) << 20 | (sy & 0xFFFFFL);
+    }
+
+    public static String debugTerrainKeys() {
+        return TERRAIN.keySet().toString();
     }
 
     public static TerrainGeometry terrainGeometry(int sectionOriginX, int sectionOriginY,

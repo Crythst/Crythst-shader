@@ -245,7 +245,8 @@ public final class ShaderPack {
                 throw new IOException("No legacy shader programs found in " + location);
             }
             return new ShaderPack(id, displayName(location), location, archive, format,
-                    description, properties, programs, files, RenderTargetConfig.parse(source, properties.values()));
+                    description, properties, programs, files, RenderTargetConfig.parse(source,
+                            mergedRenderTargetProperties(properties)));
         }
     }
 
@@ -319,5 +320,11 @@ public final class ShaderPack {
             }
         }
         return false;
+    }
+
+    private static Map<String, String> mergedRenderTargetProperties(ShaderProperties properties) {
+        Map<String, String> merged = new LinkedHashMap<>(properties.constants());
+        merged.putAll(properties.values());
+        return merged;
     }
 }

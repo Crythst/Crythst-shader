@@ -55,11 +55,14 @@ import java.util.Set;
  * shadow and G-buffer targets using RenderPearl pipelines.
  */
 final class GeometryRenderer {
+    private static final java.util.concurrent.atomic.AtomicInteger DBG_MISSING_TERRAIN =
+            new java.util.concurrent.atomic.AtomicInteger();
     private final GeometryData.VertexLayout layout;
     private final List<GeometryProgram> programs = new ArrayList<>();
     private final Map<String, GeometryProgram> byName = new LinkedHashMap<>();
     private final Set<Integer> writtenTargets = new LinkedHashSet<>();
     private final Map<String, RenderPassLayout> layoutCache = new LinkedHashMap<>();
+    private final Map<Integer, com.mojang.blaze3d.pipeline.TextureTarget> snapshotByTarget = new LinkedHashMap<>();
     private final UniformArena arena = new UniformArena();
     private boolean closed;
     private boolean loggedFailure;
@@ -128,6 +131,22 @@ final class GeometryRenderer {
         return writtenTargets;
     }
 
+    Set<Integer> storageTargets() {
+        Set<Integer> result = new LinkedHashSet<>();
+        for (GeometryProgram program : programs) {
+            for (StageMetadata.SamplerInfo sampler : program.samplerInfos()) {
+                if (!sampler.storageImage()) {
+                    continue;
+                }
+                int target = colortexIndex(sampler.name());
+                if (target >= 0) {
+                    result.add(target);
+                }
+            }
+        }
+        return result;
+    }
+
     void close() {
         closed = true;
         for (GeometryProgram program : programs) {
@@ -135,6 +154,13 @@ final class GeometryRenderer {
         }
         programs.clear();
         byName.clear();
+        for (com.mojang.blaze3d.pipeline.TextureTarget target : snapshotByTarget.values()) {
+            try {
+                target.destroyBuffers();
+            } catch (Throwable ignored) {
+            }
+        }
+        snapshotByTarget.clear();
         arena.close();
         GeometryCapture.setActiveLayout(null, false);
     }
@@ -148,13 +174,89 @@ final class GeometryRenderer {
                         ShaderRenderRuntime.ActivePack pack) {
         Set<Integer> written = new LinkedHashSet<>();
         if (!hasPrograms()) {
+            logDiagnostic("no geometry programs");
             return written;
         }
         List<GeometryCapture.TerrainDraw> terrain = GeometryCapture.terrainDraws();
         List<GeometryCapture.RenderTypeDraw> renderTypes = GeometryCapture.renderTypeDraws();
         if (terrain.isEmpty() && renderTypes.isEmpty()) {
+            logDiagnostic("captured terrain=0 renderTypes=0 programs=" + programs.size());
             return written;
         }
+        if (!loggedVertexDebug && !terrain.isEmpty()) {
+            loggedVertexDebug = true;
+            GeometryCapture.TerrainDraw d = terrain.get(0);
+            GeometryData.TerrainGeometry geo = GeometryData.terrainGeometry(
+                    d.sectionX(), d.sectionY(), d.sectionZ(), d.layer());
+            StringBuilder sb = new StringBuilder();
+            sb.append("firstDraw layer=").append(d.layer())
+              .append(" section=").append(d.sectionX()).append(',').append(d.sectionY()).append(',').append(d.sectionZ())
+              .append(" idxCount=").append(d.indexCount()).append(" firstIdx=").append(d.firstIndex())
+              .append(" baseV=").append(d.baseVertex()).append(" idxType=").append(d.indexType())
+              .append(" cam=").append(baseUniforms.camX).append(',').append(baseUniforms.camY).append(',').append(baseUniforms.camZ);
+            if (geo != null) {
+                GeometryData.SourceVertex v = new GeometryData.SourceVertex();
+                geo.source.decode(0, v);
+                float chunkX = d.sectionX() - baseUniforms.camX;
+                float chunkY = d.sectionY() - baseUniforms.camY;
+                float chunkZ = d.sectionZ() - baseUniforms.camZ;
+                org.joml.Vector4f view = new org.joml.Vector4f(v.x + chunkX, v.y + chunkY, v.z + chunkZ, 1f);
+                baseUniforms.modelView.transform(view);
+                org.joml.Vector4f clip = new org.joml.Vector4f(view);
+                baseUniforms.projectionVulkan.transform(clip);
+                sb.append(" geoSection=").append(geo.source.sectionX).append(',').append(geo.source.sectionY).append(',').append(geo.source.sectionZ)
+                  .append(" verts=").append(geo.source.vertexCount)
+                  .append(" v0=(").append(v.x).append(',').append(v.y).append(',').append(v.z).append(")")
+                  .append(" uv=(").append(v.u).append(',').append(v.v0).append(")")
+                  .append(" light=(").append(v.lightX).append(',').append(v.lightY).append(")")
+                  .append(" col=(").append(v.r).append(',').append(v.g).append(',').append(v.b).append(',').append(v.a).append(")")
+                  .append(" n=(").append(v.nx).append(',').append(v.ny).append(',').append(v.nz).append(")")
+                  .append(" chunk=").append(chunkX).append(',').append(chunkY).append(',').append(chunkZ)
+                  .append(" clip=(").append(clip.x).append(',').append(clip.y).append(',').append(clip.z).append(',').append(clip.w).append(")")
+                  .append(" mvT=(").append(baseUniforms.modelView.m30()).append(',').append(baseUniforms.modelView.m31()).append(',').append(baseUniforms.modelView.m32()).append(')')
+                  .append(" projDiag=(").append(baseUniforms.projectionVulkan.m00()).append(',').append(baseUniforms.projectionVulkan.m11()).append(',').append(baseUniforms.projectionVulkan.m22()).append(',').append(baseUniforms.projectionVulkan.m23()).append(',').append(baseUniforms.projectionVulkan.m32()).append(',').append(baseUniforms.projectionVulkan.m33()).append(')');
+                int totalVerts = 0, inFront = 0, inNdc = 0;
+                float minW = Float.MAX_VALUE, maxW = -Float.MAX_VALUE;
+                for (GeometryCapture.TerrainDraw td : terrain) {
+                    GeometryData.TerrainGeometry tg = GeometryData.terrainGeometry(
+                            td.sectionX(), td.sectionY(), td.sectionZ(), td.layer());
+                    if (tg == null) continue;
+                    float cx = td.sectionX() - baseUniforms.camX;
+                    float cy = td.sectionY() - baseUniforms.camY;
+                    float cz = td.sectionZ() - baseUniforms.camZ;
+                    GeometryData.SourceVertex sv = new GeometryData.SourceVertex();
+                    int count = Math.min(tg.source.vertexCount, 4096);
+                    for (int i = 0; i < count; i++) {
+                        tg.source.decode(i, sv);
+                        org.joml.Vector4f vp = new org.joml.Vector4f(sv.x + cx, sv.y + cy, sv.z + cz, 1f);
+                        baseUniforms.modelView.transform(vp);
+                        org.joml.Vector4f cp = new org.joml.Vector4f(vp);
+                        baseUniforms.projectionVulkan.transform(cp);
+                        totalVerts++;
+                        if (cp.w > 0) {
+                            inFront++;
+                            float nx = cp.x / cp.w, ny = cp.y / cp.w, nz = cp.z / cp.w;
+                            if (Math.abs(nx) <= 1f && Math.abs(ny) <= 1f && nz >= 0f && nz <= 1f) inNdc++;
+                        }
+                        minW = Math.min(minW, cp.w);
+                        maxW = Math.max(maxW, cp.w);
+                    }
+                }
+                sb.append(" scan(draws=").append(terrain.size()).append(" verts=").append(totalVerts)
+                  .append(" front=").append(inFront).append(" ndc=").append(inNdc)
+                  .append(" wRange=").append(minW).append("..").append(maxW).append(')');
+            }
+            CrythstShader.LOGGER.info("Crythst geometry debug: {}", sb);
+        }
+        logDiagnostic("captured terrain=" + terrain.size() + " renderTypes=" + renderTypes.size()
+                + " programs=" + programs.size()
+                + " dbgT=" + GeometryCapture.DBG_TERRAIN_CALLS.get()
+                + "/off" + GeometryCapture.DBG_TERRAIN_OFF.get()
+                + "/noinfo" + GeometryCapture.DBG_TERRAIN_NOINFO.get()
+                + " dbgS=" + GeometryCapture.DBG_STAGED_CALLS.get()
+                + "/draws" + GeometryCapture.DBG_STAGED_PENDING.get()
+                + " dbgRT=" + GeometryCapture.DBG_RT_CALLS.get()
+                + "/miss" + GeometryCapture.DBG_RT_MISSING.get());
         GpuSampler linear = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
         GpuSampler nearest = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST);
         TextureLookup lookup = new TextureLookup(minecraft, device, encoder, pack, main, linear, nearest);
@@ -167,7 +269,7 @@ final class GeometryRenderer {
         arena.begin(device, Math.min(required, 48L * 1024 * 1024));
         try {
             GeometryProgram shadow = findShadowProgram();
-            if (shadow != null) {
+            if (shadow != null && !Boolean.getBoolean("crythst.shader.debugSkipShadow")) {
                 try {
                     renderShadowPass(shadow, terrain, renderTypes, baseUniforms, pack, lookup, encoder);
                 } catch (Throwable error) {
@@ -176,18 +278,27 @@ final class GeometryRenderer {
             }
             // Build gbuffer draw groups by program.
             Map<GeometryProgram, List<DrawCommand>> groups = new LinkedHashMap<>();
+            int dbgNullProgram = 0, dbgNullGeometry = 0, dbgNullBuffer = 0;
             for (GeometryCapture.TerrainDraw draw : terrain) {
                 GeometryProgram program = chooseTerrainProgram(draw);
                 if (program == null) {
+                    dbgNullProgram++;
                     continue;
                 }
                 GeometryData.TerrainGeometry geometry = GeometryData.terrainGeometry(
                         draw.sectionX(), draw.sectionY(), draw.sectionZ(), draw.layer());
                 if (geometry == null) {
+                    dbgNullGeometry++;
+                    if (DBG_MISSING_TERRAIN.incrementAndGet() <= 12) {
+                        CrythstShader.LOGGER.info("Crythst geometry diagnostics: missing terrain geometry for section {},{},{} layer={} geomKeys={}",
+                                draw.sectionX(), draw.sectionY(), draw.sectionZ(), draw.layer(),
+                                GeometryData.debugTerrainKeys());
+                    }
                     continue;
                 }
                 GpuBuffer vertexBuffer = geometry.ensureGpu(device, layout);
                 if (vertexBuffer == null) {
+                    dbgNullBuffer++;
                     continue;
                 }
                 float chunkX = draw.sectionX() - baseUniforms.camX;
@@ -220,10 +331,35 @@ final class GeometryRenderer {
                     logOnce("gbuffer " + program.program.name(), error);
                 }
             }
+            logDiagnostic("groups=" + groups.size() + " nullProg=" + dbgNullProgram
+                    + " nullGeo=" + dbgNullGeometry + " nullBuf=" + dbgNullBuffer);
         } finally {
             arena.end();
         }
+        logDiagnostic("written targets=" + written);
         return written;
+    }
+
+    private int diagnosticFrames;
+    private boolean loggedCaptured;
+    private boolean loggedVertexDebug;
+    private boolean loggedWritten;
+
+    private void logDiagnostic(String text) {
+        boolean captured = text.startsWith("captured terrain=")
+                && !text.startsWith("captured terrain=0");
+        boolean written = text.startsWith("written targets=")
+                && !text.equals("written targets=[]");
+        if (captured) {
+            if (loggedCaptured && !Boolean.getBoolean("crythst.shader.debugGeometryVerbose")) return;
+            loggedCaptured = true;
+        } else if (written) {
+            if (loggedWritten) return;
+            loggedWritten = true;
+        } else if (diagnosticFrames++ >= 4) {
+            return;
+        }
+        CrythstShader.LOGGER.info("Crythst geometry diagnostics: {}", text);
     }
 
     private void logOnce(String what, Throwable error) {
@@ -390,7 +526,22 @@ final class GeometryRenderer {
             }
         }
         RenderPassLayout layout = renderPassLayout(formats, GpuFormat.D32_FLOAT);
-        Map<String, GeometryRenderer.Resolved> defaults = lookup.resolveDefaults(program, encoder);
+        Map<String, GeometryRenderer.Resolved> shadowOverrides = new LinkedHashMap<>();
+        Resolved shadowFallback = new Resolved(pack.whiteView, lookup.nearest);
+        for (String shadowSampler : new String[]{"shadowtex", "shadowtex0", "shadowtex1", "shadow",
+                "shadowcolor0", "shadowcolor1"}) {
+            shadowOverrides.put(shadowSampler, shadowFallback);
+        }
+        java.util.Set<GpuTexture> shadowAttached = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        for (GpuTextureView view : views) {
+            if (view != null) shadowAttached.add(view.texture());
+        }
+        if (pack.shadowDepth != null && pack.shadowDepth.getDepthTexture() != null) {
+            shadowAttached.add(pack.shadowDepth.getDepthTexture());
+        }
+        TextureLookup shadowLookup = lookup.withSamplerOverrides(shadowOverrides)
+                .withForbiddenTextures(shadowAttached);
+        Map<String, GeometryRenderer.Resolved> defaults = shadowLookup.resolveDefaults(program, encoder);
         Map<PrimitiveTopology, CompiledRenderPipeline> pipelines = new LinkedHashMap<>();
         program.ensureBlockBuffers(RenderSystem.getDevice());
         java.util.Set<PrimitiveTopology> shadowTopologies = new java.util.LinkedHashSet<>();
@@ -431,7 +582,7 @@ final class GeometryRenderer {
                 DrawCommand command = new DrawCommand(program, vertexBuffer, draw.indexBuffer(),
                         draw.indexType(), draw.firstIndex(), draw.indexCount(), draw.baseVertex(),
                         draw.topology(), chunkX, chunkY, chunkZ, null, false);
-                drawCommand(pass, command, true, baseUniforms, pack, lookup, defaults, pipelines,
+                drawCommand(pass, command, true, baseUniforms, pack, shadowLookup, defaults, pipelines,
                         encoder, bound, formats, layout);
             }
             for (GeometryCapture.RenderTypeDraw draw : renderTypes) {
@@ -441,7 +592,7 @@ final class GeometryRenderer {
                 DrawCommand command = new DrawCommand(program, draw.vertexBuffer(), draw.indexBuffer(),
                         draw.indexType(), draw.firstIndex(), draw.indexCount(), draw.baseVertex(),
                         draw.topology(), 0f, 0f, 0f, draw.textures(), draw.translucent());
-                drawCommand(pass, command, true, baseUniforms, pack, lookup, defaults, pipelines,
+                drawCommand(pass, command, true, baseUniforms, pack, shadowLookup, defaults, pipelines,
                         encoder, bound, formats, layout);
             }
         }
@@ -479,12 +630,51 @@ final class GeometryRenderer {
             return;
         }
         RenderPassLayout layout = renderPassLayout(formats, GpuFormat.D32_FLOAT);
-        Map<String, GeometryRenderer.Resolved> defaults = lookup.resolveDefaults(program, encoder);
+        // Programs often declare every colortex sampler globally even when only a
+        // subset is used. A texture that is an attachment of this pass cannot be
+        // bound as a sampled texture in Vulkan, so snapshot any attachment that is
+        // also referenced as a sampler and bind the snapshot instead.
+        Map<Integer, GeometryRenderer.Resolved> overrides = new LinkedHashMap<>();
+        java.util.Set<Integer> targetSet = new java.util.LinkedHashSet<>(targets);
+        GpuDevice gpuDevice = RenderSystem.getDevice();
+        for (StageMetadata.SamplerInfo sampler : program.samplerInfos()) {
+            int idx = colortexIndex(sampler.name());
+            if (idx < 0 || !targetSet.contains(idx) || overrides.containsKey(idx)) {
+                continue;
+            }
+            ShaderRenderRuntime.TargetSlot slot = pack.colorTargets.get(idx);
+            if (slot == null || slot.texture == null || slot.view == null) {
+                continue;
+            }
+            int width = Math.max(1, slot.width);
+            int height = Math.max(1, slot.height);
+            com.mojang.blaze3d.pipeline.TextureTarget snapshot = snapshotByTarget.get(idx);
+            if (snapshot == null) {
+                snapshot = new com.mojang.blaze3d.pipeline.TextureTarget(
+                        "crythst_geometry_snapshot_" + idx, width, height, slot.format, null);
+                snapshotByTarget.put(idx, snapshot);
+            } else if (snapshot.width != width || snapshot.height != height) {
+                snapshot.resize(width, height);
+            }
+            encoder.copyTextureToTexture(slot.texture, snapshot.getColorTexture(),
+                    0, 0, 0, 0, 0, width, height);
+            overrides.put(idx, new Resolved(snapshot.getColorTextureView(), lookup.linear));
+        }
+        java.util.Set<GpuTexture> passAttached = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        for (GpuTextureView view : views) {
+            if (view != null) passAttached.add(view.texture());
+        }
+        if (pack.gbufferDepth != null && pack.gbufferDepth.getDepthTexture() != null) {
+            passAttached.add(pack.gbufferDepth.getDepthTexture());
+        }
+        TextureLookup passLookup = lookup.withTargetOverrides(overrides)
+                .withForbiddenTextures(passAttached);
+        Map<String, GeometryRenderer.Resolved> defaults = passLookup.resolveDefaults(program, encoder);
         Map<PrimitiveTopology, CompiledRenderPipeline> pipelines = new LinkedHashMap<>();
-        program.ensureBlockBuffers(RenderSystem.getDevice());
+        program.ensureBlockBuffers(gpuDevice);
         for (DrawCommand command : commands) {
             if (!pipelines.containsKey(command.topology())) {
-                pipelines.put(command.topology(), program.ensurePipeline(RenderSystem.getDevice(),
+                pipelines.put(command.topology(), program.ensurePipeline(gpuDevice,
                         this, formats, layout, command.topology(), false, pack));
             }
         }
@@ -497,7 +687,7 @@ final class GeometryRenderer {
         try (RenderPass pass = encoder.createRenderPass(descriptor.build())) {
             TextureLookup.BindingState bound = new TextureLookup.BindingState();
             for (DrawCommand command : commands) {
-                drawCommand(pass, command, false, baseUniforms, pack, lookup, defaults, pipelines,
+                drawCommand(pass, command, false, baseUniforms, pack, passLookup, defaults, pipelines,
                         encoder, bound, formats, layout);
             }
         }
@@ -537,6 +727,9 @@ final class GeometryRenderer {
             pass.setUniform(block.getKey(), block.getValue());
         }
         lookup.bindTextures(pass, program, command, defaults, encoder, bound);
+        if (Boolean.getBoolean("crythst.shader.debugNoGeometryDraw")) {
+            return;
+        }
         pass.setVertexBuffer(0, command.vertexBuffer.slice());
         pass.setIndexBuffer(command.indexBuffer, command.indexType);
         pass.drawIndexed(command.indexCount, 1, command.firstIndex, command.baseVertex, 0);
@@ -639,6 +832,75 @@ final class GeometryRenderer {
     record Resolved(GpuTextureView view, GpuSampler sampler) {
     }
 
+    static byte[] remapDescriptorBindings(byte[] spirv, Map<String, Integer> bindings) {
+        if (spirv == null || spirv.length < 20 || spirv.length % 4 != 0 || bindings == null
+                || bindings.isEmpty()) {
+            return spirv;
+        }
+        int wordCount = spirv.length / 4;
+        int[] words = new int[wordCount];
+        java.nio.ByteBuffer buffer = java.nio.ByteBuffer.wrap(spirv)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < wordCount; i++) {
+            words[i] = buffer.getInt();
+        }
+        Map<Integer, String> names = new LinkedHashMap<>();
+        int i = 5;
+        while (i < wordCount) {
+            int first = words[i];
+            int wc = first >>> 16;
+            int op = first & 0xFFFF;
+            if (wc <= 0 || i + wc > wordCount) {
+                break;
+            }
+            if (op == 5 && wc >= 3) {
+                int id = words[i + 1];
+                StringBuilder sb = new StringBuilder();
+                outer:
+                for (int w = i + 2; w < i + wc; w++) {
+                    int word = words[w];
+                    for (int b = 0; b < 4; b++) {
+                        int ch = (word >>> (b * 8)) & 0xFF;
+                        if (ch == 0) {
+                            break outer;
+                        }
+                        sb.append((char) ch);
+                    }
+                }
+                names.put(id, sb.toString());
+            }
+            i += wc;
+        }
+        boolean changed = false;
+        i = 5;
+        while (i < wordCount) {
+            int first = words[i];
+            int wc = first >>> 16;
+            int op = first & 0xFFFF;
+            if (wc <= 0 || i + wc > wordCount) {
+                break;
+            }
+            if (op == 71 && wc >= 4 && words[i + 2] == 33) {
+                String name = names.get(words[i + 1]);
+                Integer mapped = name == null ? null : bindings.get(name);
+                if (mapped != null && words[i + 3] != mapped) {
+                    words[i + 3] = mapped;
+                    changed = true;
+                }
+            }
+            i += wc;
+        }
+        if (!changed) {
+            return spirv;
+        }
+        java.nio.ByteBuffer out = java.nio.ByteBuffer.allocate(spirv.length)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (int word : words) {
+            out.putInt(word);
+        }
+        return out.array();
+    }
+
     private static final class GeometryProgram {
         final CompiledProgram program;
         final CompiledStage vertexStage;
@@ -650,6 +912,7 @@ final class GeometryRenderer {
         final Map<String, CompiledRenderPipeline> pipelines = new LinkedHashMap<>();
         final String packedName;
         final int packedSize;
+        final Map<String, Integer> unifiedBindings;
         boolean failed;
 
         GeometryProgram(CompiledProgram program, CompiledStage vertexStage,
@@ -664,14 +927,42 @@ final class GeometryRenderer {
             this.packedName = v.hasPackedUniformBlock() ? v.uniformBlockName()
                     : f.hasPackedUniformBlock() ? f.uniformBlockName() : null;
             this.packedSize = Math.max(v.uniformBlockSize(), f.uniformBlockSize());
+            this.unifiedBindings = buildUnifiedBindings(stages);
             Set<String> seen = new LinkedHashSet<>();
             for (StageMetadata metadata : stages) {
                 for (StageMetadata.SamplerInfo sampler : metadata.samplers()) {
-                    if (seen.add(sampler.name() + "@" + sampler.binding())) {
-                        samplers.add(sampler);
+                    if (seen.add(sampler.name())) {
+                        Integer binding = unifiedBindings.get(sampler.name());
+                        samplers.add(new StageMetadata.SamplerInfo(sampler.name(),
+                                binding == null ? sampler.binding() : binding,
+                                sampler.storageImage(), sampler.imageFormat()));
                     }
                 }
             }
+        }
+
+        private static Map<String, Integer> buildUnifiedBindings(List<StageMetadata> stages) {
+            Map<String, Integer> map = new LinkedHashMap<>();
+            int next = 0;
+            for (StageMetadata metadata : stages) {
+                if (metadata.hasPackedUniformBlock() && metadata.uniformBlockSize() > 0) {
+                    String name = metadata.uniformBlockName();
+                    if (!map.containsKey(name)) {
+                        map.put(name, next++);
+                    }
+                }
+                for (StageMetadata.BlockInfo block : metadata.blocks()) {
+                    if (!map.containsKey(block.name())) {
+                        map.put(block.name(), next++);
+                    }
+                }
+                for (StageMetadata.SamplerInfo sampler : metadata.samplers()) {
+                    if (!map.containsKey(sampler.name())) {
+                        map.put(sampler.name(), next++);
+                    }
+                }
+            }
+            return map;
         }
 
         boolean inputsSupported(GeometryData.VertexLayout layout) {
@@ -708,32 +999,40 @@ final class GeometryRenderer {
             }
             try {
                 ensureBlockBuffers(device);
+                byte[] vertexSpirv = remapDescriptorBindings(vertexStage.spirv(), unifiedBindings);
+                byte[] fragmentSpirv = remapDescriptorBindings(fragmentStage.spirv(), unifiedBindings);
                 List<SpvModule> modules = new ArrayList<>();
                 modules.add(device.createSpvModule(program.name() + ".vsh",
-                        copyOffHeap(vertexStage.spirv()), ShaderType.VERTEX, "main"));
+                        copyOffHeap(vertexSpirv), ShaderType.VERTEX, "main"));
                 modules.add(device.createSpvModule(program.name() + ".fsh",
-                        copyOffHeap(fragmentStage.spirv()), ShaderType.FRAGMENT, "main"));
+                        copyOffHeap(fragmentSpirv), ShaderType.FRAGMENT, "main"));
                 List<CompiledRenderPipeline.CreateInfo.Uniform> uniforms = new ArrayList<>();
                 Map<Integer, String> bindings = new LinkedHashMap<>();
                 boolean uniformConflict = false;
                 for (StageMetadata metadata : stages) {
                     if (metadata.hasPackedUniformBlock()) {
+                        int binding = unifiedBinding(metadata.uniformBlockName(),
+                                metadata.uniformBlockBinding());
                         uniformConflict |= !addUniform(uniforms, bindings, uniforms.size(),
-                                metadata.uniformBlockName(), metadata.uniformBlockBinding(),
+                                metadata.uniformBlockName(), binding,
                                 UniformType.UNIFORM_BUFFER);
                     }
                     for (StageMetadata.BlockInfo block : metadata.blocks()) {
+                        int binding = unifiedBinding(block.name(), block.binding());
                         uniformConflict |= !addUniform(uniforms, bindings, uniforms.size(),
-                                block.name(), block.binding(), UniformType.UNIFORM_BUFFER);
+                                block.name(), binding, UniformType.UNIFORM_BUFFER);
                     }
-                    for (StageMetadata.SamplerInfo sampler : metadata.samplers()) {
-                        uniformConflict |= !addUniform(uniforms, bindings, uniforms.size(),
-                                sampler.name(), sampler.binding(),
-                                UniformType.COMBINED_IMAGE_SAMPLER);
-                    }
+                }
+                for (StageMetadata.SamplerInfo sampler : samplers) {
+                    uniformConflict |= !addUniform(uniforms, bindings, uniforms.size(),
+                            sampler.name(), sampler.binding(),
+                            UniformType.COMBINED_IMAGE_SAMPLER,
+                            sampler.storageImage() ? StoragePipelineCompiler.STORAGE_IMAGE_MARKER : null);
                 }
                 if (uniformConflict) {
                     failed = true;
+                    CrythstShader.LOGGER.warn("Crythst geometry pipeline uniform binding conflict for {}",
+                            program.name());
                     for (SpvModule module : modules) {
                         module.close();
                     }
@@ -743,9 +1042,7 @@ final class GeometryRenderer {
                 for (int i = 0; i < formats.size(); i++) {
                     colorTargets.add(ColorTargetState.DEFAULT);
                 }
-                DepthStencilState depthState = shadow
-                        ? new DepthStencilState(CompareOp.LESS_THAN_OR_EQUAL, true)
-                        : new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL, true);
+                DepthStencilState depthState = new DepthStencilState(CompareOp.LESS_THAN_OR_EQUAL, true);
                 CompiledRenderPipeline.CreateInfo info = new CompiledRenderPipeline.CreateInfo(
                         "crythst_geometry/" + program.name() + "_" + key,
                         List.copyOf(modules),
@@ -760,11 +1057,7 @@ final class GeometryRenderer {
                         List.copyOf(colorTargets),
                         topology,
                         layout.subpass(0));
-                CompiledRenderPipeline.Pending pending = device.compilePipeline(info);
-                for (SpvModule module : modules) {
-                    module.close();
-                }
-                CompiledRenderPipeline compiled = pending.finishCompile();
+                CompiledRenderPipeline compiled = StoragePipelineCompiler.compile(device, info, modules);
                 if (compiled == null) {
                     failed = true;
                     return null;
@@ -779,15 +1072,26 @@ final class GeometryRenderer {
             }
         }
 
+        private int unifiedBinding(String name, int fallback) {
+            Integer value = unifiedBindings.get(name);
+            return value == null ? fallback : value;
+        }
+
         private boolean addUniform(List<CompiledRenderPipeline.CreateInfo.Uniform> uniforms,
                                    Map<Integer, String> bindings, int index, String name, int binding,
                                    UniformType type) {
+            return addUniform(uniforms, bindings, index, name, binding, type, null);
+        }
+
+        private boolean addUniform(List<CompiledRenderPipeline.CreateInfo.Uniform> uniforms,
+                                   Map<Integer, String> bindings, int index, String name, int binding,
+                                   UniformType type, com.mojang.renderpearl.api.GpuFormat gpuFormat) {
             String existing = bindings.putIfAbsent(binding, name + ":" + type);
             if (existing != null && !existing.equals(name + ":" + type)) {
                 return false;
             }
             if (existing == null) {
-                uniforms.add(new CompiledRenderPipeline.CreateInfo.Uniform(name, 0, binding, type, null));
+                uniforms.add(new CompiledRenderPipeline.CreateInfo.Uniform(name, 0, binding, type, gpuFormat));
             }
             return true;
         }
@@ -836,10 +1140,21 @@ final class GeometryRenderer {
         final GpuSampler linear;
         final GpuSampler nearest;
         final GpuTextureView atlasView;
+        final Map<Integer, Resolved> targetOverrides;
+        final Map<String, Resolved> samplerOverrides;
+        final java.util.Set<GpuTexture> forbiddenTextures;
 
         TextureLookup(Minecraft minecraft, GpuDevice device, CommandEncoder encoder,
                       ShaderRenderRuntime.ActivePack pack, RenderTarget main,
                       GpuSampler linear, GpuSampler nearest) {
+            this(minecraft, device, encoder, pack, main, linear, nearest, null, Map.of(), Map.of(), java.util.Set.of());
+        }
+
+        TextureLookup(Minecraft minecraft, GpuDevice device, CommandEncoder encoder,
+                      ShaderRenderRuntime.ActivePack pack, RenderTarget main,
+                      GpuSampler linear, GpuSampler nearest, GpuTextureView knownAtlasView,
+                      Map<Integer, Resolved> targetOverrides, Map<String, Resolved> samplerOverrides,
+                      java.util.Set<GpuTexture> forbiddenTextures) {
             this.minecraft = minecraft;
             this.device = device;
             this.encoder = encoder;
@@ -847,13 +1162,42 @@ final class GeometryRenderer {
             this.main = main;
             this.linear = linear;
             this.nearest = nearest;
-            GpuTextureView atlas = null;
-            try {
-                var texture = minecraft.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS);
-                atlas = texture == null ? null : texture.textureView();
-            } catch (Throwable ignored) {
+            this.targetOverrides = targetOverrides == null ? Map.of() : targetOverrides;
+            this.samplerOverrides = samplerOverrides == null ? Map.of() : samplerOverrides;
+            this.forbiddenTextures = forbiddenTextures == null ? java.util.Set.of() : forbiddenTextures;
+            GpuTextureView atlas = knownAtlasView;
+            if (atlas == null) {
+                try {
+                    var texture = minecraft.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS);
+                    atlas = texture == null ? null : texture.textureView();
+                } catch (Throwable ignored) {
+                }
             }
             this.atlasView = atlas != null ? atlas : pack.whiteView;
+        }
+
+        TextureLookup withTargetOverrides(Map<Integer, Resolved> overrides) {
+            if (overrides == null || overrides.isEmpty()) {
+                return this;
+            }
+            return new TextureLookup(minecraft, device, encoder, pack, main, linear, nearest,
+                    atlasView, overrides, samplerOverrides, forbiddenTextures);
+        }
+
+        TextureLookup withSamplerOverrides(Map<String, Resolved> overrides) {
+            if (overrides == null || overrides.isEmpty()) {
+                return this;
+            }
+            return new TextureLookup(minecraft, device, encoder, pack, main, linear, nearest,
+                    atlasView, targetOverrides, overrides, forbiddenTextures);
+        }
+
+        TextureLookup withForbiddenTextures(java.util.Set<GpuTexture> forbidden) {
+            if (forbidden == null || forbidden.isEmpty()) {
+                return this;
+            }
+            return new TextureLookup(minecraft, device, encoder, pack, main, linear, nearest,
+                    atlasView, targetOverrides, samplerOverrides, forbidden);
         }
 
         static final class BindingState {
@@ -881,6 +1225,10 @@ final class GeometryRenderer {
         Resolved resolve(GeometryProgram program, String name,
                          Map<String, GeometryCapture.TextureRef> drawTextures,
                          CommandEncoder encoder) {
+            Resolved overrideByName = samplerOverrides.get(name);
+            if (overrideByName != null) {
+                return overrideByName;
+            }
             String lower = name.toLowerCase(Locale.ROOT);
             if (lower.equals("gtexture") || lower.equals("tex") || lower.equals("texture")
                     || lower.equals("gtexture0")) {
@@ -921,8 +1269,16 @@ final class GeometryRenderer {
                         ? new Resolved(pack.shadowColor1.getColorTextureView(), linear)
                         : new Resolved(pack.blackView, linear);
             }
+            ShaderRenderRuntime.CustomImageSlot customImage = pack.customImagesByName.get(name);
+            if (customImage != null && customImage.target.view != null) {
+                return new Resolved(customImage.target.view, nearest);
+            }
             int target = colortexIndex(name);
             if (target >= 0) {
+                Resolved override = targetOverrides.get(target);
+                if (override != null) {
+                    return override;
+                }
                 ShaderRenderRuntime.TargetSlot slot = pack.colorTargets.get(target);
                 return slot != null && slot.view != null
                         ? new Resolved(slot.view, linear)
@@ -930,14 +1286,6 @@ final class GeometryRenderer {
             }
             if (lower.startsWith("depthtex")) {
                 int index = trailingNumber(name);
-                if (index == 1 && pack.depthCopy1 != null
-                        && pack.depthCopy1.getDepthTextureView() != null) {
-                    return new Resolved(pack.depthCopy1.getDepthTextureView(), nearest);
-                }
-                if (index == 2 && pack.depthCopy2 != null
-                        && pack.depthCopy2.getDepthTextureView() != null) {
-                    return new Resolved(pack.depthCopy2.getDepthTextureView(), nearest);
-                }
                 if (main.getDepthTextureView() != null) {
                     return new Resolved(main.getDepthTextureView(), nearest);
                 }
@@ -974,6 +1322,9 @@ final class GeometryRenderer {
                 if (isPerDraw(name)) {
                     resolved = resolve(program, name, command.textures, encoder);
                     if (resolved != null) {
+                        if (resolved.view() != null && forbiddenTextures.contains(resolved.view().texture())) {
+                            resolved = new Resolved(pack.whiteView, resolved.sampler());
+                        }
                         pass.setUniform(name, resolved.view(), resolved.sampler());
                     }
                     continue;
@@ -982,6 +1333,9 @@ final class GeometryRenderer {
                 if (resolved == null) {
                     resolved = resolve(program, name, command.textures, encoder);
                     defaults.put(name, resolved);
+                }
+                if (resolved.view() != null && forbiddenTextures.contains(resolved.view().texture())) {
+                    resolved = new Resolved(pack.whiteView, resolved.sampler());
                 }
                 Resolved previous = state.lastByBinding.get(sampler.binding());
                 if (previous != null && previous.view() == resolved.view()

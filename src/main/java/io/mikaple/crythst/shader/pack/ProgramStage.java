@@ -33,6 +33,6 @@ public enum ProgramStage {
     }
 
     public boolean supportedByVulkanBackend() {
-        return this == VERTEX || this == FRAGMENT;
+        return this == VERTEX || this == FRAGMENT || this == COMPUTE;
     }
 }

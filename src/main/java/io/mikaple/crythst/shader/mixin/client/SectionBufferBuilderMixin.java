@@ -1,5 +1,7 @@
 package io.mikaple.crythst.shader.mixin.client;
 
+import io.mikaple.crythst.shader.render.CurrentBlockContext;
+
 import com.mojang.blaze3d.vertex.MeshData;
 import com.mojang.blaze3d.vertex.SectionBufferBuilder;
 import io.mikaple.crythst.shader.render.GeometryCapture;
@@ -29,13 +31,25 @@ public abstract class SectionBufferBuilderMixin {
     private ChunkSectionLayer layer;
 
     @Unique
-    private final List<GeometryData.QuadCapture> crythst$quads = new ArrayList<>();
+    private List<GeometryData.QuadCapture> crythst$quads;
+    @Unique
+    private static final java.util.concurrent.atomic.AtomicInteger crythst$DBG_QUAD =
+            new java.util.concurrent.atomic.AtomicInteger();
+    @Unique
+    private static final java.util.concurrent.atomic.AtomicInteger crythst$DBG_BUILD =
+            new java.util.concurrent.atomic.AtomicInteger();
+    @Unique
+    private static final java.util.concurrent.atomic.AtomicInteger crythst$DBG_RETURN =
+            new java.util.concurrent.atomic.AtomicInteger();
 
     @Inject(method = "addQuad(Lnet/minecraft/client/resources/model/geometry/BakedQuad;FFFIIJ)V",
             at = @At("HEAD"))
     private void crythst$captureQuad(BakedQuad quad, float x, float y, float z, int color,
                                      int brightnessPacked, long lightCoordsPacked, CallbackInfo ci) {
         try {
+            if (this.crythst$quads == null) {
+                this.crythst$quads = new ArrayList<>();
+            }
             GeometryData.QuadCapture capture = new GeometryData.QuadCapture();
             float minU = Float.MAX_VALUE, minV = Float.MAX_VALUE;
             float maxU = -Float.MAX_VALUE, maxV = -Float.MAX_VALUE;
@@ -124,7 +138,16 @@ public abstract class SectionBufferBuilderMixin {
             capture.tw = 1f;
             capture.mcEntity = CurrentBlockContext.get();
             this.crythst$quads.add(capture);
-        } catch (Throwable ignored) {
+        } catch (Throwable error) {
+            if (crythst$DBG_QUAD.incrementAndGet() <= 3) {
+                io.mikaple.crythst.shader.CrythstShader.LOGGER.warn(
+                        "Crythst quad capture failed", error);
+            }
+        }
+        if (crythst$DBG_QUAD.incrementAndGet() <= 3) {
+            io.mikaple.crythst.shader.CrythstShader.LOGGER.info(
+                    "Crythst quad capture count={} quadsList={}",
+                    crythst$DBG_QUAD.get(), this.crythst$quads.size());
         }
     }
 
@@ -132,8 +155,18 @@ public abstract class SectionBufferBuilderMixin {
     private void crythst$buildSource(CallbackInfoReturnable<MeshData> cir) {
         try {
             MeshData mesh = cir.getReturnValue();
-            if (mesh != null && !this.crythst$quads.isEmpty()) {
-                GeometryData.SourceMesh source = GeometryData.SourceMesh.fromQuads(this.crythst$quads, this.layer);
+            List<GeometryData.QuadCapture> indigoQuads = GeometryCapture.consumeIndigoQuads(this.layer);
+            List<GeometryData.QuadCapture> vanillaQuads = this.crythst$quads == null
+                    ? List.of() : this.crythst$quads;
+            List<GeometryData.QuadCapture> allQuads;
+            if (vanillaQuads.isEmpty()) {
+                allQuads = indigoQuads;
+            } else {
+                allQuads = new ArrayList<>(vanillaQuads);
+                allQuads.addAll(indigoQuads);
+            }
+            if (mesh != null && !allQuads.isEmpty()) {
+                GeometryData.SourceMesh source = GeometryData.SourceMesh.fromQuads(allQuads, this.layer);
                 GeometryCapture.registerMeshSource(mesh, source);
             }
         } catch (Throwable ignored) {

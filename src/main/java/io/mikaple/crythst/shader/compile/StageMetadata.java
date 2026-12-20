@@ -24,7 +24,26 @@ public record StageMetadata(
         List<BlockInfo> blocks,
         List<SamplerInfo> samplers,
         List<InterfaceInfo> inputs,
-        List<Integer> outputTargets) {
+        List<Integer> outputTargets,
+        List<ComputeResource> computeResources,
+        int localSizeX,
+        int localSizeY,
+        int localSizeZ,
+        float workGroupsRelativeX,
+        float workGroupsRelativeY,
+        int workGroupsX,
+        int workGroupsY,
+        int workGroupsZ) {
+
+    public StageMetadata(int schemaVersion, String uniformBlockName, int uniformBlockBinding,
+                         int uniformBlockSize, Map<String, Integer> uniformOffsets,
+                         Map<String, String> uniformTypes, List<BlockInfo> blocks,
+                         List<SamplerInfo> samplers, List<InterfaceInfo> inputs,
+                         List<Integer> outputTargets) {
+        this(schemaVersion, uniformBlockName, uniformBlockBinding, uniformBlockSize,
+                uniformOffsets, uniformTypes, blocks, samplers, inputs, outputTargets,
+                List.of(), 0, 0, 0, 0f, 0f, 0, 0, 0);
+    }
 
     public StageMetadata(int schemaVersion, String uniformBlockName, int uniformBlockBinding,
                          int uniformBlockSize, Map<String, Integer> uniformOffsets,
@@ -35,9 +54,18 @@ public record StageMetadata(
     }
 
     /** Bump when the persisted JSON layout or semantics change. */
-    public static final int SCHEMA_VERSION = 2;
+    public static final int SCHEMA_VERSION = 4;
     /** Name of the generated UBO carrying packed loose uniforms. */
     public static final String PACKED_UNIFORM_BLOCK_NAME = "CrythstUniforms";
+
+    /** Descriptor resource used by a Vulkan compute stage. */
+    public record ComputeResource(String name, String kind, int binding, String glslType) {
+        public ComputeResource {
+            name = name == null ? "" : name;
+            kind = kind == null ? "" : kind;
+            glslType = glslType == null ? "" : glslType;
+        }
+    }
 
     public StageMetadata {
         if (uniformBlockName == null || uniformBlockName.isEmpty()) {
@@ -50,6 +78,13 @@ public record StageMetadata(
         inputs = inputs == null ? List.of() : List.copyOf(inputs);
         outputTargets = outputTargets == null ? List.of()
                 : java.util.Collections.unmodifiableList(new ArrayList<>(outputTargets));
+        computeResources = computeResources == null ? List.of() : List.copyOf(computeResources);
+        localSizeX = Math.max(0, localSizeX);
+        localSizeY = Math.max(0, localSizeY);
+        localSizeZ = Math.max(0, localSizeZ);
+        workGroupsX = Math.max(0, workGroupsX);
+        workGroupsY = Math.max(0, workGroupsY);
+        workGroupsZ = Math.max(0, workGroupsZ);
     }
 
     public static StageMetadata empty() {
@@ -60,7 +95,12 @@ public record StageMetadata(
     public StageMetadata withOutputTargets(List<Integer> targets) {
         return new StageMetadata(schemaVersion, uniformBlockName, uniformBlockBinding,
                 uniformBlockSize, uniformOffsets, uniformTypes, blocks, samplers, inputs,
-                targets);
+                targets, computeResources, localSizeX, localSizeY, localSizeZ,
+                workGroupsRelativeX, workGroupsRelativeY, workGroupsX, workGroupsY, workGroupsZ);
+    }
+
+    public boolean isCompute() {
+        return !computeResources.isEmpty() || localSizeX > 0 || localSizeY > 0 || localSizeZ > 0;
     }
 
     private static <V> Map<String, V> copyMap(Map<String, V> map) {
@@ -88,10 +128,21 @@ public record StageMetadata(
         }
     }
 
-    /** Sampler descriptor binding. */
-    public record SamplerInfo(String name, int binding) {
+    /** Sampler / storage-image descriptor binding. */
+    public record SamplerInfo(String name, int binding, boolean storageImage, int imageFormat,
+                              String samplerType) {
+        public SamplerInfo(String name, int binding) {
+            this(name, binding, false, 0, null);
+        }
+
+        public SamplerInfo(String name, int binding, boolean storageImage, int imageFormat) {
+            this(name, binding, storageImage, imageFormat, null);
+        }
+
         public SamplerInfo {
             name = name == null ? "" : name;
+            imageFormat = Math.max(0, imageFormat);
+            samplerType = samplerType == null || samplerType.isBlank() ? null : samplerType;
         }
     }
 

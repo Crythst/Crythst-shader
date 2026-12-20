@@ -1,5 +1,7 @@
 package io.mikaple.crythst.shader.mixin.client;
 
+import io.mikaple.crythst.shader.render.CurrentBlockContext;
+
 import net.minecraft.client.renderer.block.BlockQuadOutput;
 import net.minecraft.client.renderer.block.ModelBlockRenderer;
 import net.minecraft.client.renderer.block.dispatch.BlockStateModel;

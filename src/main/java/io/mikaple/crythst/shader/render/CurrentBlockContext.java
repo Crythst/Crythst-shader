@@ -1,4 +1,4 @@
-package io.mikaple.crythst.shader.mixin.client;
+package io.mikaple.crythst.shader.render;
 
 /** Thread-local block-state id visible while quads are tessellated. */
 public final class CurrentBlockContext {

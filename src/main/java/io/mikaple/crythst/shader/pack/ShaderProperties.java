@@ -1,5 +1,8 @@
 package io.mikaple.crythst.shader.pack;
 
+import io.mikaple.crythst.shader.lang.Preprocessor;
+import io.mikaple.crythst.shader.compile.ShaderCompiler;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -22,12 +25,19 @@ import java.io.IOException;
  */
 public final class ShaderProperties {
     private final Map<String, String> values;
+    private final Map<String, String> constants;
     private final List<ShaderOption> options;
     private final Map<String, ShaderProfile> profiles;
     private final String defaultProfile;
 
     private ShaderProperties(Map<String, String> values) {
+        this(values, Map.of());
+    }
+
+    private ShaderProperties(Map<String, String> values, Map<String, String> constants) {
         this.values = Collections.unmodifiableMap(values);
+        this.constants = Collections.unmodifiableMap(new LinkedHashMap<>(
+                constants == null ? Map.of() : constants));
         Set<String> columnNames = new LinkedHashSet<>();
         for (Map.Entry<String, String> entry : values.entrySet()) {
             String key = entry.getKey();
@@ -83,48 +93,252 @@ public final class ShaderProperties {
     }
 
     public static ShaderProperties parse(String text) {
-        Map<String, String> values = new LinkedHashMap<>();
-        if (text != null) {
-            List<String> logicalLines = new ArrayList<>();
-            StringBuilder current = new StringBuilder();
-            for (String raw : text.split("\\R", -1)) {
-                String line = raw;
-                if (line.endsWith("\\")) {
-                    current.append(line, 0, line.length() - 1);
-                    continue;
-                }
-                current.append(line);
-                logicalLines.add(current.toString());
-                current.setLength(0);
+        return new ShaderProperties(parseRawValues(text));
+    }
+
+    private static List<String> logicalLines(String text) {
+        List<String> logicalLines = new ArrayList<>();
+        if (text == null) {
+            return logicalLines;
+        }
+        StringBuilder current = new StringBuilder();
+        for (String raw : text.split("\\R", -1)) {
+            String line = raw;
+            if (line.endsWith("\\")) {
+                current.append(line, 0, line.length() - 1);
+                continue;
             }
-            if (current.length() > 0) {
-                logicalLines.add(current.toString());
-            }
-            for (String line : logicalLines) {
-                String trimmed = line.trim();
-                if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith("!")) {
-                    continue;
-                }
-                int equals = trimmed.indexOf('=');
-                if (equals < 0) {
-                    values.put(trimmed, "");
-                } else {
-                    String key = trimmed.substring(0, equals).trim();
-                    String value = trimmed.substring(equals + 1).trim();
-                    if (!key.isEmpty()) {
-                        values.put(key, value);
-                    }
-                }
+            current.append(line);
+            logicalLines.add(current.toString());
+            current.setLength(0);
+        }
+        if (current.length() > 0) {
+            logicalLines.add(current.toString());
+        }
+        return logicalLines;
+    }
+
+    private static void putPropertyLine(Map<String, String> values, String line) {
+        String trimmed = line.trim();
+        if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith("!")) {
+            return;
+        }
+        int equals = trimmed.indexOf('=');
+        if (equals < 0) {
+            values.put(trimmed, "");
+        } else {
+            String key = trimmed.substring(0, equals).trim();
+            String value = trimmed.substring(equals + 1).trim();
+            if (!key.isEmpty()) {
+                values.put(key, value);
             }
         }
-        return new ShaderProperties(values);
+    }
+
+    private static Map<String, String> parseRawValues(String text) {
+        Map<String, String> values = new LinkedHashMap<>();
+        for (String line : logicalLines(text)) {
+            putPropertyLine(values, line);
+        }
+        return values;
+    }
+
+    private static String firstWord(String text) {
+        if (text == null) {
+            return "";
+        }
+        String trimmed = text.trim();
+        int i = 0;
+        while (i < trimmed.length()
+                && (Character.isLetterOrDigit(trimmed.charAt(i)) || trimmed.charAt(i) == '_')) {
+            i++;
+        }
+        return trimmed.substring(0, i);
+    }
+
+    private static Map<String, String> parseConditionalValues(String text, Map<String, String> defines,
+                                                              Map<String, String> outDefines) {
+        Map<String, String> values = new LinkedHashMap<>();
+        final class Cond {
+            boolean parentActive = true;
+            boolean thisBranch;
+            boolean anyTaken;
+        }
+        java.util.Deque<Cond> stack = new java.util.ArrayDeque<>();
+        for (String line : logicalLines(text)) {
+            String trimmed = line.trim();
+            boolean active = stack.isEmpty()
+                    ? true : (stack.peek().parentActive && stack.peek().thisBranch);
+            if (trimmed.startsWith("#")) {
+                String body = trimmed.substring(1).strip();
+                int space = body.indexOf(' ');
+                int tab = body.indexOf('\t');
+                if (space < 0 || (tab >= 0 && tab < space)) {
+                    space = tab;
+                }
+                String command = (space < 0 ? body : body.substring(0, space)).toLowerCase(Locale.ROOT);
+                String rest = space < 0 ? "" : body.substring(space + 1).strip();
+                switch (command) {
+                    case "if", "ifdef", "ifndef" -> {
+                        Cond cond = new Cond();
+                        if (!active) {
+                            cond.parentActive = false;
+                        } else {
+                            boolean condition = switch (command) {
+                                case "ifdef" -> defines.containsKey(firstWord(rest));
+                                case "ifndef" -> !defines.containsKey(firstWord(rest));
+                                default -> {
+                                    try {
+                                        yield Preprocessor.evaluateStatic(rest, defines);
+                                    } catch (RuntimeException ignored) {
+                                        yield false;
+                                    }
+                                }
+                            };
+                            cond.parentActive = true;
+                            cond.thisBranch = condition;
+                            cond.anyTaken = condition;
+                        }
+                        stack.push(cond);
+                    }
+                    case "elif" -> {
+                        if (!stack.isEmpty()) {
+                            Cond cond = stack.peek();
+                            if (cond.parentActive && !cond.anyTaken) {
+                                boolean condition;
+                                try {
+                                    condition = Preprocessor.evaluateStatic(rest, defines);
+                                } catch (RuntimeException ignored) {
+                                    condition = false;
+                                }
+                                if (condition) {
+                                    cond.thisBranch = true;
+                                    cond.anyTaken = true;
+                                } else {
+                                    cond.thisBranch = false;
+                                }
+                            } else {
+                                cond.thisBranch = false;
+                            }
+                        }
+                    }
+                    case "else" -> {
+                        if (!stack.isEmpty()) {
+                            Cond cond = stack.peek();
+                            cond.thisBranch = cond.parentActive && !cond.anyTaken;
+                            cond.anyTaken = true;
+                        }
+                    }
+                    case "endif" -> {
+                        if (!stack.isEmpty()) {
+                            stack.pop();
+                        }
+                    }
+                    case "define" -> {
+                        if (active && !rest.isEmpty()) {
+                            int sp = -1;
+                            for (int i = 0; i < rest.length(); i++) {
+                                if (Character.isWhitespace(rest.charAt(i))) {
+                                    sp = i;
+                                    break;
+                                }
+                            }
+                            String name = sp < 0 ? rest : rest.substring(0, sp);
+                            String value = sp < 0 ? "1" : rest.substring(sp + 1).strip();
+                            int comment = value.indexOf("//");
+                            if (comment >= 0) {
+                                value = value.substring(0, comment).strip();
+                            }
+                            if (!name.isEmpty() && !name.contains("(")) {
+                                defines.put(name, value);
+                                outDefines.put(name, value);
+                            }
+                        }
+                    }
+                    default -> {
+                    }
+                }
+                continue;
+            }
+            if (active) {
+                putPropertyLine(values, line);
+            }
+        }
+        return values;
+    }
+
+    private static String readSettingsText(PackSource source) {
+        StringBuilder settingsBuilder = new StringBuilder();
+        for (String file : source.files()) {
+            String lower = file.toLowerCase(Locale.ROOT);
+            if (!lower.startsWith("shaders/") || !(lower.endsWith(".glsl")
+                    || lower.endsWith(".vsh") || lower.endsWith(".fsh")
+                    || lower.endsWith(".frag") || lower.endsWith(".vert")
+                    || lower.endsWith(".geom") || lower.endsWith(".comp")
+                    || lower.endsWith(".csh") || lower.endsWith(".inc"))) {
+                continue;
+            }
+            if (lower.contains("/lang/") || lower.contains("/include/")) {
+                continue;
+            }
+            try {
+                String content = source.readString(file);
+                if (content != null && (content.contains("#define") || content.contains("const "))) {
+                    settingsBuilder.append(content).append('\n');
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        return settingsBuilder.length() == 0 ? null : settingsBuilder.toString();
     }
 
     public static ShaderProperties parse(String text, PackSource source) {
-        ShaderProperties properties = parse(text);
-        if (source != null) {
-            properties.augmentOptifineOptions(source);
+        if (source == null) {
+            return parse(text);
         }
+        Map<String, String> rawValues = parseRawValues(text);
+        Map<String, SettingDef> defs = parseSettings(readSettingsText(source));
+        Map<String, String> defines = new LinkedHashMap<>();
+        for (Map.Entry<String, SettingDef> entry : defs.entrySet()) {
+            SettingDef def = entry.getValue();
+            if (def.defineStyle) {
+                if (def.defaultValue == null || ShaderCompiler.isFalseValue(def.defaultValue)) {
+                    continue;
+                }
+                defines.put(entry.getKey(),
+                        "true".equalsIgnoreCase(def.defaultValue) ? "1" : def.defaultValue);
+            } else {
+                defines.put(entry.getKey(), def.defaultValue);
+            }
+        }
+        for (Map.Entry<String, String> entry : rawValues.entrySet()) {
+            String key = entry.getKey();
+            if (!key.startsWith("option.") || !key.endsWith(".default")) {
+                continue;
+            }
+            String name = key.substring("option.".length(), key.length() - ".default".length());
+            String value = entry.getValue();
+            SettingDef def = defs.get(name);
+            boolean defineStyle = def == null || def.defineStyle;
+            if (defineStyle) {
+                if (value == null || ShaderCompiler.isFalseValue(value)) {
+                    defines.remove(name);
+                } else {
+                    defines.put(name, "true".equalsIgnoreCase(value) ? "1" : value);
+                }
+            } else {
+                defines.put(name, value);
+            }
+        }
+        Map<String, String> propertyDefines = new LinkedHashMap<>();
+        Map<String, String> filtered = parseConditionalValues(text, defines, propertyDefines);
+        for (Map.Entry<String, String> entry : propertyDefines.entrySet()) {
+            filtered.putIfAbsent(entry.getKey(), entry.getValue());
+        }
+        Map<String, String> constants = new LinkedHashMap<>(defines);
+        constants.putAll(propertyDefines);
+        ShaderProperties properties = new ShaderProperties(filtered, constants);
+        properties.augmentOptifineOptions(source);
         return properties;
     }
 
@@ -148,7 +362,8 @@ public final class ShaderProperties {
             if (!lower.startsWith("shaders/") || !(lower.endsWith(".glsl")
                     || lower.endsWith(".vsh") || lower.endsWith(".fsh")
                     || lower.endsWith(".frag") || lower.endsWith(".vert")
-                    || lower.endsWith(".geom") || lower.endsWith(".inc"))) {
+                    || lower.endsWith(".geom") || lower.endsWith(".comp")
+                    || lower.endsWith(".csh") || lower.endsWith(".inc"))) {
                 continue;
             }
             if (lower.contains("/lang/") || lower.contains("/include/")) {
@@ -433,66 +648,130 @@ public final class ShaderProperties {
         boolean defineStyle = true;
     }
 
+    private static final Pattern SETTING_DEFINE_PATTERN = Pattern.compile(
+            "^#define\\s+([A-Za-z_]\\w*)(?:\\s+(.*))?$");
+    private static final Pattern SETTING_CONST_PATTERN = Pattern.compile(
+            "^const\\s+(?:bool|int|uint|float|double|[iub]?vec[234]|mat[234](?:x[234])?)\\s+([A-Za-z_]\\w*)\\s*=\\s*([^;]+);.*$");
+    private static final Pattern SETTING_VALUES_PATTERN = Pattern.compile("\\[([^\\]]*)\\]");
+
     private static Map<String, SettingDef> parseSettings(String settings) {
         Map<String, SettingDef> result = new LinkedHashMap<>();
         if (settings == null) {
             return result;
         }
-        Pattern definePattern = Pattern.compile(
-                "^\\s*(//)?\\s*#define\\s+([A-Za-z_]\\w*)(?:\\s+([^/\\n]*?))?\\s*(?://\\s*\\[([^\\]]*)\\])?\\s*$");
-        Pattern constPattern = Pattern.compile(
-                "^\\s*const\\s+(?:bool|int|uint|float|double|[iub]?vec[234]|mat[234](?:x[234])?)\\s+([A-Za-z_]\\w*)\\s*=\\s*([^;]+);\\s*(?://\\s*\\[([^\\]]*)\\])?.*$");
-        for (String line : settings.split("\\R")) {
-            String trimmed = line.trim();
-            if (trimmed.startsWith("//#define") || trimmed.startsWith("// #define")
-                    || trimmed.matches("^//\\s*#define.*")) {
-                Matcher m = Pattern.compile("^\\s*//\\s*#define\\s+([A-Za-z_]\\w*)(?:\\s+([^/\\n]*?))?\\s*(?://\\s*\\[([^\\]]*)\\])?\\s*$")
-                        .matcher(line);
-                if (m.matches()) {
-                    SettingDef def = new SettingDef();
-                    def.defineStyle = true;
-                    def.defaultValue = "false";
-                    String valuesText = m.group(3);
-                    if (valuesText != null && !valuesText.isBlank()) {
-                        def.values = List.of(valuesText.trim().split("\\s+"));
-                    }
-                    result.put(m.group(1), def);
-                }
+        String uncommented = stripBlockComments(settings);
+        for (String line : uncommented.split("\\R")) {
+            String content = line;
+            boolean commented = false;
+            int firstNonWs = 0;
+            while (firstNonWs < content.length()
+                    && Character.isWhitespace(content.charAt(firstNonWs))) {
+                firstNonWs++;
+            }
+            if (content.startsWith("//", firstNonWs)) {
+                commented = true;
+                content = content.substring(firstNonWs + 2);
+            }
+            int lineComment = content.indexOf("//");
+            String code;
+            String comment;
+            if (lineComment >= 0) {
+                code = content.substring(0, lineComment);
+                comment = content.substring(lineComment + 2);
+            } else {
+                code = content;
+                comment = "";
+            }
+            String trimmed = code.trim();
+            if (trimmed.isEmpty()) {
                 continue;
             }
-            Matcher dm = definePattern.matcher(line);
-            if (dm.matches() && dm.group(1) == null) {
-                String name = dm.group(2);
-                String value = dm.group(3) == null ? "" : dm.group(3).trim();
-                String valuesText = dm.group(4);
+            List<String> values = firstBracketValues(comment);
+            Matcher dm = SETTING_DEFINE_PATTERN.matcher(trimmed);
+            if (dm.matches()) {
+                String name = dm.group(1);
                 SettingDef def = new SettingDef();
                 def.defineStyle = true;
-                if (valuesText != null && !valuesText.isBlank()) {
-                    def.values = List.of(valuesText.trim().split("\\s+"));
+                if (!values.isEmpty()) {
+                    def.values = values;
                 }
-                if (value.isEmpty()) {
-                    def.defaultValue = "true";
+                if (commented) {
+                    def.defaultValue = "false";
                 } else {
-                    def.defaultValue = value.trim();
+                    String value = dm.group(2) == null ? "" : dm.group(2).trim();
+                    def.defaultValue = value.isEmpty() ? "true" : value;
                 }
                 result.put(name, def);
                 continue;
             }
-            Matcher cm = constPattern.matcher(line);
-            if (cm.matches()) {
+            Matcher cm = SETTING_CONST_PATTERN.matcher(trimmed);
+            if (cm.matches() && !commented) {
                 String name = cm.group(1);
                 String value = cm.group(2).trim().replaceAll("f$", "");
-                String valuesText = cm.group(3);
                 SettingDef def = new SettingDef();
                 def.defineStyle = false;
                 def.defaultValue = value;
-                if (valuesText != null && !valuesText.isBlank()) {
-                    def.values = List.of(valuesText.trim().split("\\s+"));
+                if (!values.isEmpty()) {
+                    def.values = values;
                 }
                 result.put(name, def);
             }
         }
         return result;
+    }
+
+    /** Removes block comments while preserving line breaks, including multi-line comments. */
+    private static String stripBlockComments(String text) {
+        StringBuilder out = new StringBuilder(text.length());
+        int i = 0;
+        int length = text.length();
+        while (i < length) {
+            if (i + 1 < length && text.charAt(i) == '/' && text.charAt(i + 1) == '*') {
+                out.append(' ');
+                out.append(' ');
+                i += 2;
+                while (i < length) {
+                    if (i + 1 < length && text.charAt(i) == '*' && text.charAt(i + 1) == '/') {
+                        out.append(' ');
+                        out.append(' ');
+                        i += 2;
+                        break;
+                    }
+                    char c = text.charAt(i);
+                    if (c == '\n' || c == '\r') {
+                        out.append(c);
+                    } else {
+                        out.append(' ');
+                    }
+                    i++;
+                }
+            } else {
+                out.append(text.charAt(i));
+                i++;
+            }
+        }
+        return out.toString();
+    }
+
+    /** Extracts whitespace-separated tokens from the first {@code [...]} list only. */
+    private static List<String> firstBracketValues(String text) {
+        if (text == null || text.isEmpty()) {
+            return List.of();
+        }
+        Matcher matcher = SETTING_VALUES_PATTERN.matcher(text);
+        if (!matcher.find()) {
+            return List.of();
+        }
+        String valuesText = matcher.group(1);
+        if (valuesText == null || valuesText.isBlank()) {
+            return List.of();
+        }
+        return List.of(valuesText.trim().split("\\s+"));
+    }
+
+    /** Macro/option constants active while parsing shaders.properties. */
+    public Map<String, String> constants() {
+        return constants;
     }
 
     public Map<String, String> values() {

@@ -249,8 +249,8 @@ public final class GlslParser {
                         throw error("invalid function parameter");
                     }
                     IrVariable.Qualifier qualifier = IrVariable.Qualifier.IN;
-                    if (paramSpec.qualifiers.contains(IrVariable.Qualifier.OUT)
-                            && paramSpec.qualifiers.contains(IrVariable.Qualifier.INOUT)) {
+                    if (paramSpec.qualifiers.contains(IrVariable.Qualifier.IN)
+                            && paramSpec.qualifiers.contains(IrVariable.Qualifier.OUT)) {
                         qualifier = IrVariable.Qualifier.INOUT;
                     } else if (paramSpec.qualifiers.contains(IrVariable.Qualifier.OUT)) {
                         qualifier = IrVariable.Qualifier.OUT;

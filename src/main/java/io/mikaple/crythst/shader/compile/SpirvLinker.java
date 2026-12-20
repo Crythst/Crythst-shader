@@ -128,6 +128,54 @@ public final class SpirvLinker {
         return new Result(vertex, newFragment, remapped, unmatched, typeMismatch);
     }
 
+    /**
+     * Fragment inputs that have no matching vertex output. Packs that supply a
+     * geometry shader declare extra interface variables there; since Vulkan
+     * pipelines here only carry vertex/fragment stages, callers can synthesize
+     * those outputs in the vertex stage.
+     */
+    public static List<StageMetadata.InterfaceInfo> missingFragmentInputs(
+            CompiledStage vertex, CompiledStage fragment) {
+        List<StageMetadata.InterfaceInfo> missing = new ArrayList<>();
+        if (vertex == null || fragment == null || fragment.metadata() == null) {
+            return missing;
+        }
+        int[] vWords = toWords(vertex.spirv());
+        ModuleInfo vInfo = parse(vWords, SC_OUTPUT);
+        java.util.Set<String> vertexOutputNames = new java.util.HashSet<>();
+        java.util.Set<Integer> usedLocations = new java.util.HashSet<>();
+        int maxLocation = -1;
+        for (Var var : vInfo.vars.values()) {
+            if (!var.builtin && var.location >= 0) {
+                vertexOutputNames.add(var.name);
+                usedLocations.add(var.location());
+                maxLocation = Math.max(maxLocation, var.location());
+            }
+        }
+        for (StageMetadata.InterfaceInfo info : fragment.metadata().inputs()) {
+            if (info.builtin() != null || info.name() == null || info.name().isBlank()) {
+                continue;
+            }
+            // Stage linkers match by name first, but Vulkan consumes varyings by
+            // location; geometry shaders often rename g_* outputs to v_* inputs
+            // while preserving locations. Only synthesize truly missing slots.
+            if (vertexOutputNames.contains(info.name())
+                    || (info.location() >= 0 && usedLocations.contains(info.location()))) {
+                continue;
+            }
+            int location = info.location() >= 0 && !usedLocations.contains(info.location())
+                    ? info.location() : maxLocation + 1;
+            while (usedLocations.contains(location)) {
+                location++;
+            }
+            usedLocations.add(location);
+            maxLocation = Math.max(maxLocation, location);
+            missing.add(new StageMetadata.InterfaceInfo(info.name(), info.typeName(),
+                    location, null, info.flat()));
+        }
+        return missing;
+    }
+
     private static final class ModuleInfo {
         final Map<Integer, Var> vars = new LinkedHashMap<>();
         final Map<Integer, String> names = new LinkedHashMap<>();

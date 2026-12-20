@@ -22,6 +22,7 @@ import io.mikaple.crythst.shader.pack.ShaderProgram;
 import io.mikaple.crythst.shader.pack.ShaderProperties;
 import io.mikaple.crythst.shader.spirv.SpirvCompiler;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.EnumMap;
@@ -78,8 +79,11 @@ public final class ShaderCompiler {
         defines.put("MC_VERSION", "26004");
         defines.put("MC_GL_VERSION", "460");
         defines.put("MC_GLSL_VERSION", "460");
-        defines.put("MC_NORMAL_MAP", "1");
-        defines.put("MC_SPECULAR_MAP", "1");
+        // Vanilla RenderPearl provides no PBR normal/specular atlases; only
+        // define these when a resource pack actually supplies them. Leaving
+        // them undefined makes shader packs fall back to flat normals and
+        // non-metallic specular instead of sampling white placeholder maps.
+        // (PBR atlas support is tracked separately.)
         defines.put("MC_RENDER_QUALITY", "1");
         defines.put("MC_SHADOW_QUALITY", "1");
         defines.put("MC_HAND_DEPTH", "0.125");
@@ -171,6 +175,26 @@ public final class ShaderCompiler {
         return defines;
     }
 
+    /** Defines Iris always provides; retried when a stage needs them to compile. */
+    private static final Map<String, String> PBR_FALLBACK_DEFINES = Map.of(
+            "MC_NORMAL_MAP", "1",
+            "MC_SPECULAR_MAP", "1");
+
+    /**
+     * Whether a compile failure looks like a missing symbol that the vanilla
+     * PBR defines would provide (for example a helper that a pack only
+     * declares inside {@code #ifdef MC_NORMAL_MAP}).
+     */
+    private static boolean needsPbrDefines(CompileError error) {
+        if (error == null) {
+            return false;
+        }
+        String message = error.describe().toLowerCase(java.util.Locale.ROOT);
+        return message.contains("unknown function")
+                || message.contains("undeclared identifier")
+                || message.contains("unknown identifier");
+    }
+
     public static boolean isFalseValue(String value) {
         if (value == null) {
             return true;
@@ -259,6 +283,7 @@ public final class ShaderCompiler {
                 utf8(stage == null ? "" : stage.name()),
                 utf8(defineText.toString()),
                 utf8(preprocessed == null ? "" : preprocessed.entryFile()),
+                utf8(preprocessed == null ? "" : preprocessed.outputTargets().toString()),
                 utf8(preprocessed == null ? "" : preprocessed.source()));
     }
 
@@ -320,6 +345,28 @@ public final class ShaderCompiler {
         return Character.isLetterOrDigit(c) || c == '_' || c == '$';
     }
 
+    private static boolean containsIdentifier(String text, String name) {
+        if (text == null || text.isEmpty() || name == null || name.isEmpty()) {
+            return false;
+        }
+        int from = 0;
+        int length = text.length();
+        int nameLength = name.length();
+        while (true) {
+            int at = text.indexOf(name, from);
+            if (at < 0) {
+                return false;
+            }
+            boolean startOk = at == 0 || !isIdentifierPart(text.charAt(at - 1));
+            int end = at + nameLength;
+            boolean endOk = end >= length || !isIdentifierPart(text.charAt(end));
+            if (startOk && endOk) {
+                return true;
+            }
+            from = at + 1;
+        }
+    }
+
     // ---- Metadata --------------------------------------------------------
 
     /** Extracts the render-bridge metadata from an analysed/emitted module. */
@@ -335,7 +382,13 @@ public final class ShaderCompiler {
                 uniformOffsets.put(variable.name, variable.uniformOffset);
                 uniformTypes.put(variable.name, variable.type.glslName());
             } else if (variable.kind == IrVariable.Kind.SAMPLER) {
-                samplers.add(new StageMetadata.SamplerInfo(variable.name, variable.spirvBinding));
+                boolean storageImage = variable.type != null && variable.type.isSampler()
+                        && variable.type.sampler() != null && variable.type.sampler().isImage();
+                int imageFormat = storageImage ? variable.type.sampler().imageFormat() : 0;
+                String samplerType = variable.type.sampler() == null ? null
+                        : variable.type.sampler().keyword();
+                samplers.add(new StageMetadata.SamplerInfo(variable.name, variable.spirvBinding,
+                        storageImage, imageFormat, samplerType));
             }
         }
         List<StageMetadata.BlockInfo> blocks = new ArrayList<>();
@@ -366,6 +419,31 @@ public final class ShaderCompiler {
 
     // ---- Single stage ----------------------------------------------------
 
+    private static List<String> collectExtensions(PackSource source, PreprocessedSource preprocessed) {
+        java.util.LinkedHashSet<String> extensions = new java.util.LinkedHashSet<>();
+        if (source == null || preprocessed == null) {
+            return new ArrayList<>();
+        }
+        for (String include : preprocessed.includedFiles()) {
+            String text;
+            try {
+                text = source.readString(include);
+            } catch (IOException ignored) {
+                continue;
+            }
+            if (text == null) {
+                continue;
+            }
+            for (String line : text.split("\\R")) {
+                String trimmed = line.trim();
+                if (trimmed.startsWith("#extension")) {
+                    extensions.add(trimmed);
+                }
+            }
+        }
+        return new ArrayList<>(extensions);
+    }
+
     /**
      * Compiles one stage, consulting and populating the disk cache.
      *
@@ -375,7 +453,22 @@ public final class ShaderCompiler {
      */
     public CompiledStage compileStage(ShaderPack pack, PackSource source, String programName,
                                       ProgramStage stage, String sourceFile, ShaderConfig config) {
+        return compileStage(pack, source, programName, stage, sourceFile, config, null);
+    }
+
+    private CompiledStage compileStage(ShaderPack pack, PackSource source, String programName,
+                                       ProgramStage stage, String sourceFile, ShaderConfig config,
+                                       java.util.function.UnaryOperator<String> sourceAugmenter) {
+        return compileStage(pack, source, programName, stage, sourceFile, config, sourceAugmenter,
+                Map.of());
+    }
+
+    private CompiledStage compileStage(ShaderPack pack, PackSource source, String programName,
+                                       ProgramStage stage, String sourceFile, ShaderConfig config,
+                                       java.util.function.UnaryOperator<String> sourceAugmenter,
+                                       Map<String, String> extraDefines) {
         Map<String, String> defines = buildDefines(pack, config, stage, programName);
+        defines.putAll(extraDefines);
         Preprocessor preprocessor = new Preprocessor(source).defineAll(defines)
                 .lockMacros(optionNames(pack));
         if (pack != null && pack.properties() != null) {
@@ -391,6 +484,14 @@ public final class ShaderCompiler {
             }
         }
         PreprocessedSource preprocessed = preprocessor.process(sourceFile);
+        if (stage == ProgramStage.VERTEX && sourceAugmenter != null) {
+            String augmented = sourceAugmenter.apply(preprocessed.source());
+            if (augmented != null && !augmented.equals(preprocessed.source())) {
+                preprocessed = new PreprocessedSource(preprocessed.entryFile(), augmented,
+                        preprocessed.version(), preprocessed.es(), preprocessed.includedFiles(),
+                        preprocessed.outputTargets());
+            }
+        }
         String key = cacheKey(pack, programName, stage, defines, preprocessed);
 
         var cachedSpirv = cache.getSpirv(key);
@@ -406,6 +507,51 @@ public final class ShaderCompiler {
         }
 
         long startNanos = System.nanoTime();
+        if (stage == ProgramStage.COMPUTE) {
+            List<String> extensions = collectExtensions(source, preprocessed);
+            ShadercComputeCompiler.Result result = ShadercComputeCompiler.compile(
+                    programName, preprocessed.source(), extensions);
+            byte[] spirv = result.spirv();
+            if (!ShaderDiskCache.isValidSpirv(spirv)) {
+                throw new ShaderCompileException("compute compiler produced invalid SPIR-V ("
+                        + (spirv == null ? 0 : spirv.length) + " bytes)", sourceFile, 0);
+            }
+            List<StageMetadata.ComputeResource> resources = new ArrayList<>();
+            List<StageMetadata.SamplerInfo> samplers = new ArrayList<>();
+            for (ShadercComputeCompiler.Resource resource : result.resources()) {
+                String kind = resource.kind() == null ? "" : resource.kind().name();
+                resources.add(new StageMetadata.ComputeResource(resource.name(), kind,
+                        resource.binding(), resource.glslType()));
+                if ("COMBINED_SAMPLER".equals(kind)) {
+                    samplers.add(new StageMetadata.SamplerInfo(resource.name(), resource.binding()));
+                }
+            }
+            boolean hasUniformBlock = result.uniformBlockSize() > 0;
+            String blockName = hasUniformBlock ? StageMetadata.PACKED_UNIFORM_BLOCK_NAME : null;
+            StageMetadata metadata = new StageMetadata(StageMetadata.SCHEMA_VERSION,
+                    blockName,
+                    hasUniformBlock ? result.uniformBlockBinding() : -1,
+                    result.uniformBlockSize(),
+                    result.uniformOffsets(),
+                    result.uniformTypes(),
+                    List.of(),
+                    samplers,
+                    List.of(),
+                    preprocessed.outputTargets(),
+                    resources,
+                    result.localSizeX(), result.localSizeY(), result.localSizeZ(),
+                    result.workGroupsRelativeX() == null ? 0f : result.workGroupsRelativeX(),
+                    result.workGroupsRelativeY() == null ? 0f : result.workGroupsRelativeY(),
+                    result.workGroupsX() == null ? 0 : result.workGroupsX(),
+                    result.workGroupsY() == null ? 0 : result.workGroupsY(),
+                    result.workGroupsZ() == null ? 0 : result.workGroupsZ());
+            long millis = (System.nanoTime() - startNanos) / 1_000_000L;
+            String irText = result.rewrittenSource() == null ? "" : result.rewrittenSource();
+            cache.putSpirv(key, spirv);
+            cache.putMetadata(key, metadata);
+            cache.putIr(key, irText);
+            return new CompiledStage(programName, stage, key, spirv, false, millis, irText, metadata);
+        }
         PreprocessedSource parseSource = preprocessed;
         if (stage == ProgramStage.VERTEX) {
             String rewritten = rewriteVertexCompatibility(preprocessed.source());
@@ -433,6 +579,40 @@ public final class ShaderCompiler {
         cache.putMetadata(key, metadata);
         cache.putIr(key, irText);
         return new CompiledStage(programName, stage, key, spirv, false, millis, irText, metadata);
+    }
+
+    private static int indexOfMain(String source) {
+        if (source == null) {
+            return -1;
+        }
+        java.util.regex.Matcher matcher = java.util.regex.Pattern
+                .compile("\\bvoid\\s+main\\s*\\(").matcher(source);
+        return matcher.find() ? matcher.start() : -1;
+    }
+
+    private static String defaultGeometryInterfaceValue(String name, String typeName) {
+        String lower = name == null ? "" : name.toLowerCase(java.util.Locale.ROOT);
+        if (lower.contains("textureresolution")) {
+            return "16.0";
+        }
+        String type = typeName == null ? "float" : typeName.trim();
+        return switch (type) {
+            case "float" -> "0.0";
+            case "int" -> "0";
+            case "uint" -> "0u";
+            case "vec2" -> "vec2(0.0)";
+            case "vec3" -> "vec3(0.0)";
+            case "vec4" -> "vec4(0.0)";
+            case "ivec2" -> "ivec2(0)";
+            case "ivec3" -> "ivec3(0)";
+            case "ivec4" -> "ivec4(0)";
+            case "uvec2" -> "uvec2(0u)";
+            case "uvec3" -> "uvec3(0u)";
+            case "uvec4" -> "uvec4(0u)";
+            case "mat3" -> "mat3(1.0)";
+            case "mat4" -> "mat4(1.0)";
+            default -> "0.0";
+        };
     }
 
     // ---- Whole pack ------------------------------------------------------
@@ -515,8 +695,32 @@ public final class ShaderCompiler {
                                     failedStages, program.name(), stage.name(), null));
                         }
                     } catch (Throwable failure) {
-                        failedStages++;
                         CompileError error = toError(program.name(), stage, sourceFile, failure);
+                        // Iris always defines MC_NORMAL_MAP/MC_SPECULAR_MAP. Some packs
+                        // only compile with those defines present, while others render
+                        // better without them (they fall back to flat normals instead of
+                        // sampling placeholder atlases). Retry once with the PBR
+                        // defines enabled before giving up on the stage.
+                        if (needsPbrDefines(error)) {
+                            try {
+                                CompiledStage retried = compileStage(pack, source, program.name(),
+                                        stage, sourceFile, config, null, PBR_FALLBACK_DEFINES);
+                                stageMap.put(stage, retried);
+                                if (retried.fromCache()) {
+                                    cachedStages++;
+                                } else {
+                                    compiledStages++;
+                                }
+                                CrythstShader.LOGGER.info(
+                                        "Retried {} [{}] with PBR defines after: {}",
+                                        program.name(), stage.name(), error.describe());
+                                continue;
+                            } catch (Throwable retryFailure) {
+                                failure = retryFailure;
+                                error = toError(program.name(), stage, sourceFile, failure);
+                            }
+                        }
+                        failedStages++;
                         errors.add(error);
                         CrythstShader.LOGGER.warn("Shader compile failed: {}", error.describe());
                         if (progress != null) {
@@ -525,6 +729,43 @@ public final class ShaderCompiler {
                                     totalStages, completed, cachedStages, compiledStages,
                                     failedStages, program.name(), stage.name(), error.describe()));
                         }
+                    }
+                }
+                if (stageMap.containsKey(ProgramStage.VERTEX)
+                        && stageMap.containsKey(ProgramStage.FRAGMENT)
+                        && program.sourceFiles().containsKey(ProgramStage.GEOMETRY)) {
+                    List<StageMetadata.InterfaceInfo> missingInputs =
+                            SpirvLinker.missingFragmentInputs(stageMap.get(ProgramStage.VERTEX),
+                                    stageMap.get(ProgramStage.FRAGMENT));
+                    if (!missingInputs.isEmpty()) {
+                        StringBuilder decls = new StringBuilder();
+                        StringBuilder assigns = new StringBuilder();
+                        for (StageMetadata.InterfaceInfo info : missingInputs) {
+                            decls.append("layout(location = ").append(Math.max(0, info.location()))
+                                    .append(") ").append(info.flat() ? "flat " : "")
+                                    .append("out ").append(info.typeName()).append(' ')
+                                    .append(info.name()).append(";\n");
+                            assigns.append(info.name()).append(" = ")
+                                    .append(defaultGeometryInterfaceValue(info.name(), info.typeName()))
+                                    .append(";\n");
+                        }
+                        java.util.function.UnaryOperator<String> augment = src -> {
+                            int mainIdx = indexOfMain(src);
+                            if (mainIdx < 0) {
+                                return src;
+                            }
+                            int brace = src.indexOf('{', mainIdx);
+                            if (brace < 0) {
+                                return src;
+                            }
+                            return src.substring(0, mainIdx) + decls + src.substring(mainIdx, brace + 1)
+                                    + "\n" + assigns + src.substring(brace + 1);
+                        };
+                        stageMap.put(ProgramStage.VERTEX, compileStage(pack, source, program.name(),
+                                ProgramStage.VERTEX, program.sourceFiles().get(ProgramStage.VERTEX),
+                                config, augment));
+                        CrythstShader.LOGGER.info("Synthesized {} geometry-shader interface output(s) for {}: {}",
+                                missingInputs.size(), program.name(), missingInputs);
                     }
                 }
                 if (stageMap.containsKey(ProgramStage.VERTEX)

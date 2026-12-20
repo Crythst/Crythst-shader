@@ -21,7 +21,7 @@ import java.util.Map;
 @Mixin(CompiledSectionMesh.class)
 public abstract class CompiledSectionMeshMixin {
     @Unique
-    private final List<GeometryData.SourceMesh> crythst$terrainSources = new ArrayList<>();
+    private List<GeometryData.SourceMesh> crythst$terrainSources;
 
     @Inject(method = "<init>", at = @At("RETURN"))
     private void crythst$collectSources(TranslucencyPointOfView view, SectionCompiler.Results results,
@@ -35,6 +35,9 @@ public abstract class CompiledSectionMeshMixin {
                 if (source != null) {
                     source.layer = entry.getKey();
                     GeometryData.registerTerrainGeometry(source);
+                    if (this.crythst$terrainSources == null) {
+                        this.crythst$terrainSources = new ArrayList<>();
+                    }
                     this.crythst$terrainSources.add(source);
                 }
             }
@@ -44,6 +47,9 @@ public abstract class CompiledSectionMeshMixin {
 
     @Inject(method = "close", at = @At("HEAD"))
     private void crythst$releaseSources(CallbackInfo ci) {
+        if (this.crythst$terrainSources == null) {
+            return;
+        }
         for (GeometryData.SourceMesh source : this.crythst$terrainSources) {
             try {
                 GeometryData.unregisterTerrainGeometry(source);
